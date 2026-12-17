@@ -1,0 +1,1892 @@
+diff --git a/client.go b/client.go
+index 881dce3..ed7e41a 100644
+--- a/client.go
++++ b/client.go
+@@ -50,6 +50,12 @@ type Client struct {
+ 	tunReqs chan tunnelReq // 隧道更新请求队列
+ 	cancel  context.CancelFunc
+ 
++	// closed 在 Run 退出 / Close 时关闭，用于唤醒阻塞在 requestTunnelMutation
++	// 等待应答的调用方（连接断开后 processTunnelUpdates 不再消费队列）。
++	// 本客户端为单次 Run 生命周期设计（复用场景请重新 New()）。
++	closed     chan struct{}
++	closedOnce sync.Once
++
+ 	restartRequested atomic.Bool // 服务端请求重启，Run() 不再重连
+ 
+ 	// ser2mq 隧道管理器
+@@ -160,6 +166,7 @@ func New(cfg *Config) (*Client, error) {
+ 		events:     newEventBus(),
+ 		tunnels:    append([]Tunnel{}, cfg.Tunnels...),
+ 		tunReqs:    make(chan tunnelReq, 16),
++		closed:     make(chan struct{}),
+ 		ser2mqMgr:  ser2mqMgr,
+ 		ser2netMgr: ser2netMgr,
+ 		vpnMgr:     vpnMgr,
+@@ -174,6 +181,7 @@ func New(cfg *Config) (*Client, error) {
+ func (c *Client) Run(ctx context.Context) error {
+ 	ctx, c.cancel = context.WithCancel(ctx)
+ 	defer c.cancel()
++	defer c.closedOnce.Do(func() { close(c.closed) })
+ 
+ 	// 通知各管理器当前节点 ID（在隧道更新前就绪）
+ 	if c.ser2mqMgr != nil {
+@@ -230,6 +238,18 @@ func (c *Client) Run(ctx context.Context) error {
+ 		c.close()
+ 		c.events.Emit(Event{Type: EventDisconnected})
+ 
++		// 排空未处理的隧道变更请求并回复错误：
++		// 否则滞留请求会在重连后被新 consumer 迟滞应用，且调用方早已超时放弃
++		for {
++			select {
++			case req := <-c.tunReqs:
++				req.resp <- fmt.Errorf("connection lost, tunnel update aborted")
++				continue
++			default:
++			}
++			break
++		}
++
+ 		if c.restartRequested.Load() {
+ 			log.Println("Restart requested by server, exiting Run()")
+ 			return nil
+@@ -244,6 +264,7 @@ func (c *Client) Close() {
+ 	if c.cancel != nil {
+ 		c.cancel()
+ 	}
++	c.closedOnce.Do(func() { close(c.closed) })
+ 	c.close()
+ 
+ 	// 关闭管理器
+@@ -318,6 +339,9 @@ func (c *Client) RemoveTunnel(name string) error {
+ 
+ // UpdateTunnels 替换全部隧道并同步到服务端
+ func (c *Client) UpdateTunnels(tunnels []Tunnel) error {
++	if !c.Connected() {
++		return fmt.Errorf("not connected to server, tunnel operations require active connection")
++	}
+ 	for _, t := range tunnels {
+ 		if err := t.Validate(); err != nil {
+ 			return err
+@@ -339,7 +363,14 @@ func (c *Client) requestTunnelMutation(mutation tunnelMutation) error {
+ 	}
+ 	select {
+ 	case c.tunReqs <- req:
+-		return <-req.resp
++		// 等待应答时须同时监听关闭信号：Connected() 是 TOCTOU 检查，
++		// 入队后连接可能立刻断开，processTunnelUpdates 退出后无人应答
++		select {
++		case err := <-req.resp:
++			return err
++		case <-c.closed:
++			return fmt.Errorf("client is shutting down, tunnel update aborted")
++		}
+ 	default:
+ 		return fmt.Errorf("tunnel update queue full")
+ 	}
+@@ -842,15 +873,15 @@ func (c *Client) dispatchStream(stream *smux.Stream) {
+ 		if err == nil && len(line) > 1 {
+ 			tunnelName := string(line[1 : len(line)-1]) // 跳过 \x00 和 \n
+ 			stream.SetReadDeadline(time.Time{})
+-			proxy.HandleRawStream(stream, br, func() string {
++			proxy.HandleRawStream(stream, br, func() (string, string) {
+ 				c.mu.RLock()
+ 				defer c.mu.RUnlock()
+ 				for _, t := range c.tunnels {
+ 					if t.Name == tunnelName && t.IsEnabled() && (t.Type == TunnelTypeTCP || t.Type == TunnelTypeUDP) {
+-						return t.Target
++						return t.Target, string(t.Type)
+ 					}
+ 				}
+-				return ""
++				return "", ""
+ 			}, tunnelName)
+ 			return
+ 		}
+@@ -908,15 +939,15 @@ func (c *Client) dispatchStream(stream *smux.Stream) {
+ 
+ 	// fallback：TCP/UDP 原始转发（兼容旧服务端，匹配第一个 TCP/UDP 隧道）
+ 	stream.SetReadDeadline(time.Time{})
+-	proxy.HandleRawStream(stream, br, func() string {
++	proxy.HandleRawStream(stream, br, func() (string, string) {
+ 		c.mu.RLock()
+ 		defer c.mu.RUnlock()
+ 		for _, t := range c.tunnels {
+ 			if t.IsEnabled() && (t.Type == TunnelTypeTCP || t.Type == TunnelTypeUDP) {
+-				return t.Target
++				return t.Target, string(t.Type)
+ 			}
+ 		}
+-		return ""
++		return "", ""
+ 	}, "")
+ }
+ 
+@@ -1245,8 +1276,9 @@ type Stats struct {
+ 
+ func (c *Client) Stats() Stats {
+ 	tunnelStats := proxy.TunnelTrafficStats()
+-	tunnels := make([]proxy.TunnelTraffic, 0, len(c.tunnels))
+-	for _, t := range c.Tunnels() {
++	current := c.Tunnels() // 统一走锁内快照，禁止绕过 c.mu 直接摸 c.tunnels
++	tunnels := make([]proxy.TunnelTraffic, 0, len(current))
++	for _, t := range current {
+ 		if ts, ok := tunnelStats[t.Name]; ok {
+ 			tunnels = append(tunnels, ts)
+ 		} else {
+diff --git a/cmd/moleagent-desktop/app.go b/cmd/moleagent-desktop/app.go
+index bbf4fde..b2f5aa7 100644
+--- a/cmd/moleagent-desktop/app.go
++++ b/cmd/moleagent-desktop/app.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"log"
+ 	"sync"
++	"time"
+ 
+ 	"moleAgent_client"
+ 	"moleAgent_client/cmd/moleagent-desktop/internal/node"
+@@ -145,11 +146,38 @@ func (a *App) startClientWithNode(n *node.Node) error {
+ 	}
+ 
+ 	ctx := context.Background()
+-	go newClient.Run(ctx)
++	go func() {
++		if err := newClient.Run(ctx); err != nil {
++			log.Printf("client run error: %v", err)
++		}
++		// 服务端远程 restart 的设计是"退出进程，由 supervisor 拉起"；
++		// 桌面端进程内没有 supervisor，必须自行重建客户端，否则节点静默掉线
++		if newClient.RestartRequested() {
++			a.clientMu.Lock()
++			still := a.client == newClient
++			a.clientMu.Unlock()
++			if still {
++				log.Printf("restart requested by server, relaunching client for node: %s", n.Name)
++				time.Sleep(time.Second)
++				if err := a.startClientWithNode(n); err != nil {
++					log.Printf("relaunch client for node %s failed: %v", n.Name, err)
++				}
++			}
++		}
++	}()
+ 	log.Printf("client started for node: %s", n.Name)
+ 	return nil
+ }
+ 
++// builtinPortAddr 读取内置 HTTP 端口。
++// a.builtinPort 被 HTTP 服务启停方法（写）与 Wails 绑定/状态查询（读）并发访问，
++// 裸读构成数据竞争（string 为双字，可能撕裂）。
++func (a *App) builtinPortAddr() string {
++	a.serverMu.Lock()
++	defer a.serverMu.Unlock()
++	return a.builtinPort
++}
++
+ func (a *App) clientConfigForNode(n *node.Node) *moleAgent_client.Config {
+ 	nodeName := n.NodeName
+ 	if nodeName == "" {
+@@ -162,7 +190,7 @@ func (a *App) clientConfigForNode(n *node.Node) *moleAgent_client.Config {
+ 		NodeName:          nodeName,
+ 		Transport:         n.Transport,
+ 		UseTLS:            n.TLS,
+-		BuiltinHTTP:       a.builtinPort,
++		BuiltinHTTP:       a.builtinPortAddr(),
+ 		HeartbeatInterval: 10e9,
+ 		HeartbeatTimeout:  5e9,
+ 		ReconnectInterval: 5e9,
+@@ -193,7 +221,7 @@ func (a *App) switchNode(nodeID string) error {
+ 		return errString("node not found")
+ 	}
+ 
+-	if err := validateDesktopNode(n, a.builtinPort); err != nil {
++	if err := validateDesktopNode(n, a.builtinPortAddr()); err != nil {
+ 		return err
+ 	}
+ 	if err := a.startClientWithNode(n); err != nil {
+@@ -338,11 +366,11 @@ func (a *App) GetSer2MQStatus(name string) string {
+ }
+ 
+ func (a *App) GetBuiltinHTTPPort() string {
+-	return a.builtinPort
++	return a.builtinPortAddr()
+ }
+ 
+ func (a *App) GetBuiltinHTTPBaseURL() string {
+-	return "http://" + a.builtinPort
++	return "http://" + a.builtinPortAddr()
+ }
+ 
+ func (a *App) GetShellInfo() string {
+@@ -397,7 +425,7 @@ func (a *App) AddNode(nodeJSON string) string {
+ 	if n.Token == "" {
+ 		return errorJSON("token is required")
+ 	}
+-	if err := validateDesktopNode(&n, a.builtinPort); err != nil {
++	if err := validateDesktopNode(&n, a.builtinPortAddr()); err != nil {
+ 		return errorJSON(err.Error())
+ 	}
+ 	if err := a.nodeMgr.Add(n); err != nil {
+@@ -423,7 +451,7 @@ func (a *App) UpdateNode(id string, nodeJSON string) string {
+ 	if err := json.Unmarshal([]byte(nodeJSON), &n); err != nil {
+ 		return errorJSON("parse node: " + err.Error())
+ 	}
+-	if err := validateDesktopNode(&n, a.builtinPort); err != nil {
++	if err := validateDesktopNode(&n, a.builtinPortAddr()); err != nil {
+ 		return errorJSON(err.Error())
+ 	}
+ 	if err := a.nodeMgr.Update(id, n); err != nil {
+diff --git a/cmd/moleagent-desktop/http_server.go b/cmd/moleagent-desktop/http_server.go
+index 00bd749..bedb2cd 100644
+--- a/cmd/moleagent-desktop/http_server.go
++++ b/cmd/moleagent-desktop/http_server.go
+@@ -31,9 +31,10 @@ func (s builtinHTTPServer) close(ctx context.Context) error {
+ }
+ 
+ func (a *App) startBuiltinHTTPServer() error {
+-	candidates := []string{a.builtinPort}
++	currentPort := a.builtinPortAddr()
++	candidates := []string{currentPort}
+ 	defaultAddr := "127.0.0.1:59870"
+-	if defaultAddr != "" && defaultAddr != a.builtinPort {
++	if defaultAddr != "" && defaultAddr != currentPort {
+ 		candidates = append(candidates, defaultAddr)
+ 	}
+ 	candidates = append(candidates, "127.0.0.1:0")
+@@ -48,8 +49,8 @@ func (a *App) startBuiltinHTTPServer() error {
+ 
+ 		a.serverMu.Lock()
+ 		a.apiServer = server
+-		a.serverMu.Unlock()
+ 		a.builtinPort = actualAddr
++		a.serverMu.Unlock()
+ 
+ 		if a.nodeMgr != nil && candidate != "127.0.0.1:0" && actualAddr != a.nodeMgr.GetBuiltinHTTP() {
+ 			a.nodeMgr.SetBuiltinHTTP(actualAddr)
+@@ -77,7 +78,7 @@ func (a *App) stopBuiltinHTTPServer(ctx context.Context) error {
+ }
+ 
+ func (a *App) restartBuiltinHTTPServer() error {
+-	server, actualAddr, err := a.openBuiltinHTTPServer(a.builtinPort)
++	server, actualAddr, err := a.openBuiltinHTTPServer(a.builtinPortAddr())
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -85,14 +86,14 @@ func (a *App) restartBuiltinHTTPServer() error {
+ 	a.serverMu.Lock()
+ 	old := a.apiServer
+ 	a.apiServer = server
++	a.builtinPort = actualAddr
+ 	a.serverMu.Unlock()
+ 
+-	a.builtinPort = actualAddr
+ 	return old.close(context.Background())
+ }
+ 
+ func (a *App) setBuiltinHTTPPort(port string) error {
+-	if port == "" || port == a.builtinPort {
++	if port == "" || port == a.builtinPortAddr() {
+ 		return nil
+ 	}
+ 	server, actualAddr, err := a.openBuiltinHTTPServer(port)
+@@ -103,15 +104,15 @@ func (a *App) setBuiltinHTTPPort(port string) error {
+ 	a.serverMu.Lock()
+ 	old := a.apiServer
+ 	a.apiServer = server
+-	a.serverMu.Unlock()
+-
+ 	oldPort := a.builtinPort
+ 	a.builtinPort = actualAddr
++	a.serverMu.Unlock()
++
+ 	if a.nodeMgr != nil {
+ 		a.nodeMgr.SetBuiltinHTTP(actualAddr)
+ 		if err := a.nodeMgr.Save(); err != nil {
+-			a.builtinPort = oldPort
+ 			a.serverMu.Lock()
++			a.builtinPort = oldPort
+ 			a.apiServer = old
+ 			a.serverMu.Unlock()
+ 			_ = server.close(context.Background())
+diff --git a/cmd/moleagent-desktop/internal/node/node.go b/cmd/moleagent-desktop/internal/node/node.go
+index ab94e52..f6f7722 100644
+--- a/cmd/moleagent-desktop/internal/node/node.go
++++ b/cmd/moleagent-desktop/internal/node/node.go
+@@ -32,9 +32,10 @@ type Config struct {
+ 
+ // Manager 节点管理器
+ type Manager struct {
+-	mu     sync.RWMutex
+-	config *Config
+-	cfgPath string
++	mu         sync.RWMutex
++	config     *Config
++	cfgPath    string
++	loadFailed bool // Load 失败时置位：防止 shutdown 用空配置覆盖原文件
+ }
+ 
+ var defaultBuiltinHTTP = "127.0.0.1:59870"
+@@ -63,11 +64,13 @@ func (m *Manager) Load() error {
+ 			// 文件不存在，使用默认配置
+ 			return nil
+ 		}
++		m.loadFailed = true
+ 		return fmt.Errorf("read config: %w", err)
+ 	}
+ 
+ 	var cfg Config
+ 	if err := json.Unmarshal(data, &cfg); err != nil {
++		m.loadFailed = true
+ 		return fmt.Errorf("parse config: %w", err)
+ 	}
+ 	normalizeConfig(&cfg)
+@@ -78,8 +81,14 @@ func (m *Manager) Load() error {
+ 
+ // Save 保存配置到文件
+ func (m *Manager) Save() error {
+-	m.mu.RLock()
+-	defer m.mu.RUnlock()
++	// 写操作必须持写锁：RWMutex 只隔离 Save 与 mutator，不隔离 Save 与 Save
++	m.mu.Lock()
++	defer m.mu.Unlock()
++
++	if m.loadFailed {
++		// 配置加载失败时内存里是空默认值：落盘会把用户的节点表（含 token）永久覆盖掉
++		return fmt.Errorf("config %s failed to load, refusing to overwrite", m.cfgPath)
++	}
+ 
+ 	// 确保目录存在
+ 	dir := filepath.Dir(m.cfgPath)
+@@ -92,9 +101,15 @@ func (m *Manager) Save() error {
+ 		return fmt.Errorf("marshal: %w", err)
+ 	}
+ 
+-	if err := os.WriteFile(m.cfgPath, data, 0644); err != nil {
++	// 0600：配置含节点 token；临时文件+rename 原子替换，避免中途崩溃留下截断文件
++	tmp := m.cfgPath + ".tmp"
++	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+ 		return fmt.Errorf("write config: %w", err)
+ 	}
++	if err := os.Rename(tmp, m.cfgPath); err != nil {
++		_ = os.Remove(tmp)
++		return fmt.Errorf("rename config: %w", err)
++	}
+ 
+ 	return nil
+ }
+diff --git a/cmd/moleagent-manager/internal/node/node.go b/cmd/moleagent-manager/internal/node/node.go
+index 8191f56..3fec41d 100644
+--- a/cmd/moleagent-manager/internal/node/node.go
++++ b/cmd/moleagent-manager/internal/node/node.go
+@@ -32,9 +32,10 @@ const defaultNodePort = 59870
+ 
+ // Manager 节点管理器
+ type Manager struct {
+-	mu      sync.RWMutex
+-	config  *Config
+-	cfgPath string
++	mu         sync.RWMutex
++	config     *Config
++	cfgPath    string
++	loadFailed bool // Load 失败时置位：防止 shutdown 用空配置覆盖原文件
+ }
+ 
+ // NewManager 创建节点管理器
+@@ -70,11 +71,13 @@ func (m *Manager) Load() error {
+ 			m.config.CurrentNode = "本地"
+ 			return nil
+ 		}
++		m.loadFailed = true
+ 		return fmt.Errorf("read config: %w", err)
+ 	}
+ 
+ 	var cfg Config
+ 	if err := json.Unmarshal(data, &cfg); err != nil {
++		m.loadFailed = true
+ 		return fmt.Errorf("parse config: %w", err)
+ 	}
+ 	normalizeConfig(&cfg)
+@@ -85,8 +88,14 @@ func (m *Manager) Load() error {
+ 
+ // Save 保存配置到文件
+ func (m *Manager) Save() error {
+-	m.mu.RLock()
+-	defer m.mu.RUnlock()
++	// 写操作必须持写锁：RWMutex 只隔离 Save 与 mutator，不隔离 Save 与 Save
++	m.mu.Lock()
++	defer m.mu.Unlock()
++
++	if m.loadFailed {
++		// 配置加载失败时内存里是空默认值：落盘会把用户的节点表（含 token）永久覆盖掉
++		return fmt.Errorf("config %s failed to load, refusing to overwrite", m.cfgPath)
++	}
+ 
+ 	// 确保目录存在
+ 	dir := filepath.Dir(m.cfgPath)
+@@ -99,9 +108,15 @@ func (m *Manager) Save() error {
+ 		return fmt.Errorf("marshal: %w", err)
+ 	}
+ 
+-	if err := os.WriteFile(m.cfgPath, data, 0644); err != nil {
++	// 0600：配置含节点 token；临时文件+rename 原子替换，避免中途崩溃留下截断文件
++	tmp := m.cfgPath + ".tmp"
++	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+ 		return fmt.Errorf("write config: %w", err)
+ 	}
++	if err := os.Rename(tmp, m.cfgPath); err != nil {
++		_ = os.Remove(tmp)
++		return fmt.Errorf("rename config: %w", err)
++	}
+ 
+ 	return nil
+ }
+diff --git a/config.go b/config.go
+index 2712e15..0c1a44d 100644
+--- a/config.go
++++ b/config.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"os"
++	"strings"
+ 	"time"
+ )
+ 
+@@ -47,6 +48,9 @@ type KCPConfig struct {
+ 	RecvWindow   int    `json:"recv_window"`
+ }
+ 
++// minDuration 时间量配置下限：拦截负值与"秒数误写成纳秒"的配置错误
++const minDuration = 10 * time.Millisecond
++
+ // LoadConfigFile 从 JSON 文件加载配置
+ func LoadConfigFile(path string) (*Config, error) {
+ 	data, err := os.ReadFile(path)
+@@ -125,6 +129,26 @@ func (c *Config) Validate() error {
+ 		return fmt.Errorf("TLS is not applicable to KCP transport; use kcp.key for encryption instead")
+ 	}
+ 
++	// ws 传输的地址 scheme 必须与 tls 标志一致，否则行为与配置相悖：
++	// tls=true + ws:// 会静默退化为明文（TLS 配置被忽略）
++	if c.Transport == "ws" && strings.Contains(c.ServerAddr, "://") {
++		if c.UseTLS && strings.HasPrefix(c.ServerAddr, "ws://") {
++			return fmt.Errorf("transport ws: tls=true 但 server_addr 为 ws://（将退化为明文连接）；请改用 wss:// 或关闭 tls")
++		}
++	}
++
++	// 时间量在 JSON 中按纳秒解析（"heartbeat_interval": 10 即 10ns）：
++	// 过小的心跳/重连间隔会造成 ping 洪泛或热循环，负值使 time.NewTicker 直接 panic
++	for name, d := range map[string]time.Duration{
++		"heartbeat_interval": c.HeartbeatInterval,
++		"heartbeat_timeout":  c.HeartbeatTimeout,
++		"reconnect_interval": c.ReconnectInterval,
++	} {
++		if d < minDuration {
++			return fmt.Errorf("%s must be >= %v (json numbers are parsed as nanoseconds; did you mean seconds?)", name, minDuration)
++		}
++	}
++
+ 	if c.KCP.DataShards+c.KCP.ParityShards > 255 {
+ 		return fmt.Errorf("kcp data_shards(%d) + parity_shards(%d) must not exceed 255", c.KCP.DataShards, c.KCP.ParityShards)
+ 	}
+diff --git a/internal/builtin/server.go b/internal/builtin/server.go
+index bc3a22b..2f7576b 100644
+--- a/internal/builtin/server.go
++++ b/internal/builtin/server.go
+@@ -22,8 +22,9 @@ var staticFS embed.FS
+ 
+ // StartHTTPServer 启动内置 HTTP 服务（含隧道管理 API）
+ func StartHTTPServer(addr string, client *moleAgent_client.Client) error {
+-	// 绑定所有网卡：localhost:18080 → 0.0.0.0:18080
+-	if host, port, err := net.SplitHostPort(addr); err == nil && host != "" && host != "0.0.0.0" {
++	// 仅端口形式（":18080"）绑定所有网卡；显式指定的 host（如默认 127.0.0.1）
++	// 必须尊重——本服务无鉴权且隧道 Para 含凭据，静默改绑 0.0.0.0 会把凭据暴露给局域网
++	if host, port, err := net.SplitHostPort(addr); err == nil && host == "" {
+ 		addr = "0.0.0.0:" + port
+ 	}
+ 	log.Printf("Built-in HTTP server listening on %s", addr)
+@@ -313,6 +314,8 @@ func handleTunnelStream(w http.ResponseWriter, r *http.Request, c *moleAgent_cli
+ 	if t := r.URL.Query().Get("tail"); t != "" {
+ 		if v, e := strconv.Atoi(t); e != nil || v < 0 {
+ 			tail = 20
++		} else {
++			tail = v
+ 		}
+ 	}
+ 	if tail > 200 {
+diff --git a/internal/p2p/easyp2p/lan.go b/internal/p2p/easyp2p/lan.go
+index e7b5235..43e05e7 100644
+--- a/internal/p2p/easyp2p/lan.go
++++ b/internal/p2p/easyp2p/lan.go
+@@ -244,6 +244,7 @@ type lanMcast struct {
+ 	warned  map[string]struct{}
+ 	warnMu  sync.Mutex
+ 	enumErr error
++	bcastMu sync.Mutex // SetMulticastInterface→WriteTo 必须原子，否则并发广播会从错误网卡发出
+ }
+ 
+ type lanMcastIface struct {
+@@ -306,6 +307,11 @@ func newLanMcastWithInterfaces(listInterfaces func() ([]net.Interface, error), l
+ func (mc *lanMcast) Close() { mc.rawConn.Close() }
+ 
+ func (mc *lanMcast) broadcast(data []byte) {
++	// initiator 与 responder 的广播/应答并发复用同一 conn，
++	// "SetMulticastInterface→WriteTo" 两步必须整体串行，否则包可能从别的网卡出去
++	mc.bcastMu.Lock()
++	defer mc.bcastMu.Unlock()
++
+ 	if mc.enumErr != nil {
+ 		mc.warnOnce("ifaces-enum", "interface enumeration failed: %v", mc.enumErr)
+ 	}
+diff --git a/internal/p2p/easyp2p/mqtt_signal.go b/internal/p2p/easyp2p/mqtt_signal.go
+index e61eafc..ec46fe3 100644
+--- a/internal/p2p/easyp2p/mqtt_signal.go
++++ b/internal/p2p/easyp2p/mqtt_signal.go
+@@ -197,7 +197,9 @@ func (s *MQTTSignalSession) connectBroker(brokerAddr string, qvals url.Values, i
+ 		SetClientID(s.clientID).
+ 		SetConnectTimeout(5 * time.Second).
+ 		SetAutoReconnect(true).
+-		SetConnectRetry(true).
++		// 不开 ConnectRetry：开启后首连失败时 Connect token 永不 settle，
++		// fail 通道死代码化，broker 不可达时每个模式尝试都烧满 120s 看门狗。
++		// 首连快速失败由 fail 通道处理；建连后的重连仍由 AutoReconnect 负责。
+ 		SetConnectRetryInterval(3 * time.Second).
+ 		SetDialer(dialer)
+ 	if u, p := currentSignalCreds(); u != "" {
+@@ -213,7 +215,9 @@ func (s *MQTTSignalSession) connectBroker(brokerAddr string, qvals url.Values, i
+ 		tlsConfig = &tls.Config{
+ 			InsecureSkipVerify: insecure,
+ 		}
+-		if !insecure && net.ParseIP(qvals.Get("_host")) == nil {
++		// ServerName 留空 + 未跳过校验 = Go TLS 握手直接报错（既发不出 ClientHello）。
++		// IP 字面量同样可作 ServerName：Go 会按 IP SAN 校验证书
++		if !insecure {
+ 			tlsConfig.ServerName = qvals.Get("_host")
+ 		}
+ 		if serverName := qvals.Get("servername"); serverName != "" {
+@@ -262,9 +266,11 @@ func (s *MQTTSignalSession) connectBroker(brokerAddr string, qvals url.Values, i
+ 		s.subscribeClient(s.ctx, client, index, topic, qos)
+ 	}
+ 
++	// 非阻塞发送：ready 容量 1 且 monitor 消费一次即退出，
++	// 多 broker 全部连上时后来的 send 会永久阻塞直到 session Close
+ 	select {
+ 	case ready <- struct{}{}:
+-	case <-s.ctx.Done():
++	default:
+ 	}
+ }
+ 
+diff --git a/internal/p2p/easyp2p/p2p.go b/internal/p2p/easyp2p/p2p.go
+index 1547fa5..dc1d06c 100644
+--- a/internal/p2p/easyp2p/p2p.go
++++ b/internal/p2p/easyp2p/p2p.go
+@@ -210,16 +210,19 @@ func MQTT_SecureExchangeWithSession[T any](ctx context.Context, signal *MQTTSign
+ 		var zero T
+ 		var remoteSecurePayload securePayload
+ 		verIncomp := "possible version incompatibility with the peer"
+-		if err = json.Unmarshal([]byte(data), &remoteSecurePayload); err != nil {
+-			return zero, fmt.Errorf("failed to unmarshal remote secure payload: %w (%s)", err, verIncomp)
++		// 必须用局部变量：本闭包会经 msgHandler 在 paho 路由 goroutine 上并发执行，
++		// 写外层命名返回值 err 与主 goroutine 的 decoder 调用构成数据竞争，
++		// 且迟到的写入可把成功结果腐蚀为失败（或反之）
++		if uerr := json.Unmarshal([]byte(data), &remoteSecurePayload); uerr != nil {
++			return zero, fmt.Errorf("failed to unmarshal remote secure payload: %w (%s)", uerr, verIncomp)
+ 		}
+-		plain, err := decryptAES(myKey[:], &remoteSecurePayload)
+-		if err != nil {
+-			return zero, fmt.Errorf("failed to decrypt remote payload: %w (%s)", err, verIncomp)
++		plain, derr := decryptAES(myKey[:], &remoteSecurePayload)
++		if derr != nil {
++			return zero, fmt.Errorf("failed to decrypt remote payload: %w (%s)", derr, verIncomp)
+ 		}
+ 		var remotePayload T
+-		if err = json.Unmarshal(plain, &remotePayload); err != nil {
+-			return zero, fmt.Errorf("failed to unmarshal remote exchange payload: %w (%s)", err, verIncomp)
++		if uerr := json.Unmarshal(plain, &remotePayload); uerr != nil {
++			return zero, fmt.Errorf("failed to unmarshal remote exchange payload: %w (%s)", uerr, verIncomp)
+ 		}
+ 		return remotePayload, nil
+ 	}
+@@ -933,6 +936,7 @@ func Easy_P2P_MP(ctx context.Context, network, bind, sessionUid string, multipat
+ 	}
+ 	// Do_autoP2PEx返回的p2pInfos是优先考虑建立TCP来排序的。
+ 	var p2pInfo *P2PAddressInfo
++	var candidateIdx int
+ 	var round int
+ 	var CorS []bool = []bool{false, true, false}
+ 	var role int = 0 // 0: unknown, 1: client, 2: server
+@@ -942,14 +946,25 @@ func Easy_P2P_MP(ctx context.Context, network, bind, sessionUid string, multipat
+ 	var networksUsed []string
+ 	var maxRounds = 5
+ 
+-	for _, p2pInfo = range p2pInfos {
++	for candidateIdx, p2pInfo = range p2pInfos {
+ 		if err := ctx.Err(); err != nil {
+ 			return nil, err
+ 		}
+ 		if sessCtx.RelayAvailable && relayModeAttempted == 0 && round+1 >= maxRounds {
+-			// 在最后一轮前至少尝试一次 relay 模式，如果还没有尝试过，并且后续的候选里有 relay 的话
++			// 在最后一轮前优先尝试 relay 模式。仅当后续确实还有 relay 候选时
++			// 才跳过当前直连候选：否则 relay 实际不通时，被跳过的直连候选
++			// 永远失去尝试机会，本可成功的打洞变成整体失败
+ 			if p2pInfo.LocalNATType != "relay" && p2pInfo.RemoteNATType != "relay" {
+-				continue
++				hasLaterRelay := false
++				for _, later := range p2pInfos[candidateIdx+1:] {
++					if later.LocalNATType == "relay" || later.RemoteNATType == "relay" {
++						hasLaterRelay = true
++						break
++					}
++				}
++				if hasLaterRelay {
++					continue
++				}
+ 			}
+ 		}
+ 
+@@ -1207,7 +1222,9 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
+ 				stopPunching()
+ 				pickOnce.Do(func() {
+ 					buconn.SetRemoteAddr(buconn.GetLastPacketRemoteAddr())
+-					netx.SetUDPTTL(uconn, 64)
++					// 经 buconn 取当前连接：写协程可能已 Rebuild 换过源端口，
++					// 直接读局部变量 uconn 与写协程构成数据竞争
++					netx.SetUDPTTL(buconn.CurrentConn(), 64)
+ 					buconn.Write(punchPayload) //类似TCP三次握手收到SYN+ACK后，发送个ACK
+ 					if err := netx.WaitContext(ctxRound, 250*time.Millisecond); err != nil {
+ 						return
+diff --git a/internal/p2p/engine/mode_v4_relay.go b/internal/p2p/engine/mode_v4_relay.go
+index b01d429..5d1c11d 100644
+--- a/internal/p2p/engine/mode_v4_relay.go
++++ b/internal/p2p/engine/mode_v4_relay.go
+@@ -52,7 +52,7 @@ func ModeV4Relay(ctx context.Context, deps Deps) (*session.Outcome, *[crypto.Key
+ 		tcpConn.Close()
+ 		return nil, nil, fmt.Errorf("v4-relay send token: %w", err)
+ 	}
+-	line, err := readRelayReply(tcpConn, 130*time.Second)
++	line, err := readRelayReply(ctx, tcpConn, 130*time.Second)
+ 	if err != nil || !strings.HasPrefix(line, "RELAY_READY") {
+ 		tcpConn.Close()
+ 		return nil, nil, fmt.Errorf("v4-relay pair: %s (%v)", line, err)
+@@ -78,13 +78,28 @@ func ModeV4Relay(ctx context.Context, deps Deps) (*session.Outcome, *[crypto.Key
+ // readRelayReply 读 relay server 首行应答（RELAY_READY / ERROR），带超时。
+ // 逐字节读以避免 bufio 预读吞掉后续字节：配对成功后 relay 立即 io.Copy 透传对端流量，
+ // 用 bufio.NewReader 会把紧随 RELAY_READY 到达的 TLS ClientHello 字节缓存后丢弃，破坏握手。
+-func readRelayReply(conn net.Conn, timeout time.Duration) (string, error) {
++// ctx 取消（看门狗 120s < socket deadline 130s）时提前解除读阻塞，避免 Close 被拖住。
++func readRelayReply(ctx context.Context, conn net.Conn, timeout time.Duration) (string, error) {
+ 	conn.SetReadDeadline(time.Now().Add(timeout))
+ 	defer conn.SetReadDeadline(time.Time{})
++
++	done := make(chan struct{})
++	go func() {
++		select {
++		case <-ctx.Done():
++			conn.SetReadDeadline(time.Now()) // 立刻打断阻塞中的 Read
++		case <-done:
++		}
++	}()
++	defer close(done)
++
+ 	var line []byte
+ 	one := make([]byte, 1)
+ 	for {
+ 		if _, err := conn.Read(one); err != nil {
++			if ctx.Err() != nil {
++				err = ctx.Err()
++			}
+ 			return strings.TrimSpace(string(line)), err
+ 		}
+ 		if one[0] == '\n' {
+diff --git a/internal/p2p/engine/mode_v6_tcp.go b/internal/p2p/engine/mode_v6_tcp.go
+index 4a0c956..7fda4d4 100644
+--- a/internal/p2p/engine/mode_v6_tcp.go
++++ b/internal/p2p/engine/mode_v6_tcp.go
+@@ -85,13 +85,15 @@ func ModeV6TCP(ctx context.Context, deps Deps) (*session.Outcome, *[crypto.KeyLe
+ 		return nil, nil, errors.New("v6-tcp: no valid peer IPv6 address")
+ 	}
+ 
+-	tcpConn, _, err := tcpProbeV6Bidirectional(ctx, ln, peerAddrs, 15*time.Second)
++	// 角色在探测前确定（纯地址序比较，两端结果必然相反），供双向探测配对使用
++	isClient := strings.Join(sortedCopy(localAddrs), ",") < strings.Join(sortedCopy(remote.Addrs), ",")
++
++	tcpConn, _, err := tcpProbeV6Bidirectional(ctx, ln, peerAddrs, 15*time.Second, isClient)
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("v6-tcp connect: %w", err)
+ 	}
+ 	transport.TuneTCPConn(tcpConn)
+ 
+-	isClient := strings.Join(sortedCopy(localAddrs), ",") < strings.Join(sortedCopy(remote.Addrs), ",")
+ 	mux, err := secureUpgrade(ctx, tcpConn, sharedKey, isClient, false, logWriter(deps))
+ 	if err != nil {
+ 		tcpConn.Close()
+@@ -105,9 +107,12 @@ func ModeV6TCP(ctx context.Context, deps Deps) (*session.Outcome, *[crypto.KeyLe
+ 	}, sharedKey, nil
+ }
+ 
+-// tcpProbeV6Bidirectional runs accept (peer→me) and dial (me→peer) concurrently;
+-// first successful connection wins. Robust against asymmetric IPv6 routing.
+-func tcpProbeV6Bidirectional(ctx context.Context, ln net.Listener, peerAddrs []*net.TCPAddr, timeout time.Duration) (*net.TCPConn, string, error) {
++// tcpProbeV6Bidirectional runs accept (peer→me) and dial (me→peer) concurrently.
++// 非对称路由下只有单方向成功，天然配对；对称路由下两端可能各自持有不同物理连接，
++// first-result-wins 会配对错位（各自关掉对方保留连接的对端），
++// 因此成功方向齐全时必须按两端互补的确定性角色配对：
++// preferDial 一端保留自己拨出的连接，对端保留自己接受的连接——同一条物理连接。
++func tcpProbeV6Bidirectional(ctx context.Context, ln net.Listener, peerAddrs []*net.TCPAddr, timeout time.Duration, preferDial bool) (*net.TCPConn, string, error) {
+ 	type res struct {
+ 		conn *net.TCPConn
+ 		via  string
+@@ -131,24 +136,33 @@ func tcpProbeV6Bidirectional(ctx context.Context, ln net.Listener, peerAddrs []*
+ 		ch <- res{c, "dial (me→peer)"}
+ 	}()
+ 
+-	var winner *net.TCPConn
+-	var via string
++	var dialRes, acceptRes *res
+ 	var errs []string
+ 	for i := 0; i < 2; i++ {
+ 		r := <-ch
+ 		if r.conn != nil {
+-			if winner == nil {
+-				winner = r.conn
+-				via = r.via
+-			} else {
+-				r.conn.Close() // loser
++			switch {
++			case strings.HasPrefix(r.via, "dial"):
++				dialRes = &r
++			default:
++				acceptRes = &r
+ 			}
+ 		} else {
+ 			errs = append(errs, r.via)
+ 		}
+ 	}
+-	if winner != nil {
+-		return winner, via, nil
++	switch {
++	case dialRes != nil && acceptRes != nil:
++		if preferDial {
++			acceptRes.conn.Close() // loser
++			return dialRes.conn, dialRes.via, nil
++		}
++		dialRes.conn.Close() // loser
++		return acceptRes.conn, acceptRes.via, nil
++	case dialRes != nil:
++		return dialRes.conn, dialRes.via, nil
++	case acceptRes != nil:
++		return acceptRes.conn, acceptRes.via, nil
+ 	}
+ 	return nil, "", fmt.Errorf("both directions failed: %s", strings.Join(errs, "; "))
+ }
+diff --git a/internal/p2p/netx/UDPConn.go b/internal/p2p/netx/UDPConn.go
+index 9122c31..56da265 100644
+--- a/internal/p2p/netx/UDPConn.go
++++ b/internal/p2p/netx/UDPConn.go
+@@ -74,6 +74,15 @@ func (b *BoundUDPConn) GetLastPacketRemoteAddr() string {
+ 	return b.lastPacketAddr
+ }
+ 
++// CurrentConn 返回当前底层连接（Rebuild 换源端口后随之更新）。
++// 跨 goroutine 持有 conn 引用的场景（如打洞读协程设 TTL）必须经此读取，
++// 直接读 Rebuild 写入前的局部变量构成数据竞争。
++func (b *BoundUDPConn) CurrentConn() net.PacketConn {
++	b.connmu.Lock()
++	defer b.connmu.Unlock()
++	return b.conn
++}
++
+ func (b *BoundUDPConn) SetSupportRebuild(support bool) {
+ 	b.supportRebuild = support
+ }
+diff --git a/internal/p2p/netx/race_conn.go b/internal/p2p/netx/race_conn.go
+index 91918e9..abb33fd 100644
+--- a/internal/p2p/netx/race_conn.go
++++ b/internal/p2p/netx/race_conn.go
+@@ -219,8 +219,9 @@ func (r *RaceConn) Read(b []byte) (n int, err error) {
+ 		if res.err != nil {
+ 			return 0, res.err
+ 		}
+-		copy(b, res.data)
+-		return len(res.data), nil
++		// io.Reader 契约要求 n <= len(b)：数据报长于调用方缓冲时只能截断，
++		// 返回全长会让 pion/stun 等按 n 重切切片的调用方越界 panic
++		return copy(b, res.data), nil
+ 	case <-r.ctx.Done():
+ 		return 0, net.ErrClosed
+ 	}
+diff --git a/internal/p2p/netx/udp_bridge.go b/internal/p2p/netx/udp_bridge.go
+index c3e791b..62efd74 100644
+--- a/internal/p2p/netx/udp_bridge.go
++++ b/internal/p2p/netx/udp_bridge.go
+@@ -28,8 +28,9 @@ type BridgeConn struct {
+ 	mu sync.RWMutex
+ 	C  net.Conn // external forwarder, replaceable
+ 
+-	closed chan struct{}
+-	ErrCh  chan error
++	closed    chan struct{}
++	closeOnce sync.Once // 并发 Close（读/写循环的致命错误路径）会二次 close panic
++	ErrCh     chan error
+ }
+ 
+ // NewBridge creates A and B as connected UDP conns bound to random local addresses.
+@@ -232,21 +233,18 @@ func (bc *BridgeConn) loopAtoC() {
+ 
+ // Close shuts down bridge and all conns
+ func (bc *BridgeConn) Close() {
+-	select {
+-	case <-bc.closed:
+-		return
+-	default:
++	bc.closeOnce.Do(func() {
+ 		close(bc.closed)
+-	}
+ 
+-	bc.A.Close()
+-	bc.B.Close()
++		bc.A.Close()
++		bc.B.Close()
+ 
+-	bc.mu.Lock()
+-	if bc.C != nil {
+-		// 这里的 Close 会触发正在运行的 runSpecificCtoA 退出
+-		bc.C.Close()
+-		bc.C = nil
+-	}
+-	bc.mu.Unlock()
++		bc.mu.Lock()
++		if bc.C != nil {
++			// 这里的 Close 会触发正在运行的 runSpecificCtoA 退出
++			bc.C.Close()
++			bc.C = nil
++		}
++		bc.mu.Unlock()
++	})
+ }
+diff --git a/internal/p2p/session/consts.go b/internal/p2p/session/consts.go
+index cd6b7cd..1bcbfaa 100644
+--- a/internal/p2p/session/consts.go
++++ b/internal/p2p/session/consts.go
+@@ -11,6 +11,10 @@ import (
+ const (
+ 	HeartbeatFreq = 10 * time.Second
+ 	ReadTimeout   = 35 * time.Second
++
++	// streamHeaderTimeout 入站流首部（magic 4 字节）的读取上限：
++	// accept 循环同步读首部，无上限时一条只开不写的流即可挂死全部入站服务
++	streamHeaderTimeout = 30 * time.Second
+ )
+ 
+ // Outcome is what a successful connection mode produces; the session layer
+diff --git a/internal/p2p/session/filetransfer.go b/internal/p2p/session/filetransfer.go
+index 30a3e4d..c04a69a 100644
+--- a/internal/p2p/session/filetransfer.go
++++ b/internal/p2p/session/filetransfer.go
+@@ -194,7 +194,9 @@ func HandleFileRX(st net.Conn, dir string, onComplete func(fileName, savePath st
+ 	start := time.Now()
+ 	written, copyErr := io.Copy(out, io.LimitReader(st, int64(fileSize)))
+ 	elapsed := time.Since(start)
+-	if copyErr != nil {
++	// 对端提前关流时 io.Copy 以 EOF 正常结束（written < fileSize）：
++	// 截断文件与传输中断同样必须按失败处理，否则半截文件被当作完整接收
++	if copyErr != nil || written != int64(fileSize) {
+ 		// 网络/连接中断：删除残缺半成品，不触发 onComplete——失败不得上报为成功。
+ 		_ = os.Remove(saveName)
+ 		log.Printf("[RECV] %s FAILED: copy aborted at %s / %s: %v",
+diff --git a/internal/p2p/session/session_secure.go b/internal/p2p/session/session_secure.go
+index 276191e..18eceb9 100644
+--- a/internal/p2p/session/session_secure.go
++++ b/internal/p2p/session/session_secure.go
+@@ -326,12 +326,16 @@ func (s *secureSession) Run(_ context.Context) error {
+ 				log.Printf("[session secure] accept stream: %v", e)
+ 				return
+ 			}
++			// 首 4 字节 magic 必须限时：同步 ReadFull 无 deadline 时，
++			// 一条只开不写的 stream 即可挂死整个 accept 循环（全部入站服务停摆）
++			st.SetReadDeadline(time.Now().Add(streamHeaderTimeout))
+ 			header := make([]byte, 4)
+ 			if _, e := io.ReadFull(st, header); e != nil {
+ 				log.Printf("[session secure] stream header: %v", e)
+ 				st.Close()
+ 				continue
+ 			}
++			st.SetReadDeadline(time.Time{})
+ 			magic := binary.BigEndian.Uint32(header)
+ 			switch magic {
+ 			case FileMagic:
+diff --git a/internal/p2p/tunnel/tcp.go b/internal/p2p/tunnel/tcp.go
+index 837c8dc..cf719da 100644
+--- a/internal/p2p/tunnel/tcp.go
++++ b/internal/p2p/tunnel/tcp.go
+@@ -3,10 +3,12 @@
+ package tunnel
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"log"
+ 	"net"
++	"time"
+ )
+ 
+ // StartTCPListener starts a TCP listener for the tunnel (initiator side).
+@@ -42,9 +44,15 @@ func StartTCPListener(t *Tunnel, mux StreamOpener) error {
+ 				case <-t.done:
+ 					return
+ 				default:
+-					log.Printf("[tunnel] %s accept: %v", t.StringID(), err)
++				}
++				if errors.Is(err, net.ErrClosed) {
+ 					return
+ 				}
++				// 瞬态错误（如 EMFILE）不能静默退出：否则 listener 已死
++				// 而 tunnel 状态仍 Active，端口无人监听且不会自愈
++				log.Printf("[tunnel] %s accept: %v", t.StringID(), err)
++				time.Sleep(100 * time.Millisecond)
++				continue
+ 			}
+ 			go t.bridgeTCP(mux, localConn.(*net.TCPConn))
+ 		}
+diff --git a/internal/protocol/types.go b/internal/protocol/types.go
+index 66561a8..736e92b 100644
+--- a/internal/protocol/types.go
++++ b/internal/protocol/types.go
+@@ -19,7 +19,8 @@ type Tunnel struct {
+ 	Domain     string          `json:"domain,omitempty"`
+ 	ListenPort int             `json:"listen_port,omitempty"`
+ 	Enabled    *bool           `json:"enabled,omitempty"`
+-	Para       json.RawMessage `json:"para,omitempty"` // 扩展配置（ser2mq/vpn-manager）
++	Para       json.RawMessage `json:"para,omitempty"`  // 扩展配置（ser2mq/vpn-manager）
++	RateLimit  json.RawMessage `json:"rate_limit,omitempty"` // 服务端专属限速配置，原样透传（tunnel_update 全量回传时防止服务端限速配置被清空）
+ }
+ 
+ // ControlCmd 控制命令
+diff --git a/internal/proxy/http.go b/internal/proxy/http.go
+index a694eff..cbdb514 100644
+--- a/internal/proxy/http.go
++++ b/internal/proxy/http.go
+@@ -2,7 +2,6 @@ package proxy
+ 
+ import (
+ 	"bufio"
+-	"bytes"
+ 	"crypto/tls"
+ 	"fmt"
+ 	"io"
+@@ -10,8 +9,10 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"net/url"
++	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ )
+ 
+@@ -90,12 +91,12 @@ func handleHTTP(stream io.Writer, req *http.Request, target, tunnelName string)
+ 	proxyURL := targetURL.ResolveReference(req.URL)
+ 	proxyURL.RawQuery = req.URL.RawQuery
+ 
+-	// 读取请求体并计数
+-	var reqBytes int64
++	// 请求体流式转发并计数：不整体驻留内存（大上传 OOM），
++	// 且中途读错会让 client.Do 失败——半截 body 不再被当作完整 body 转发
++	var bodyCounter *countingBody
+ 	if req.Body != nil {
+-		body, _ := io.ReadAll(req.Body)
+-		reqBytes = int64(len(body))
+-		req.Body = io.NopCloser(bytes.NewReader(body))
++		bodyCounter = &countingBody{rc: req.Body}
++		req.Body = bodyCounter
+ 	}
+ 
+ 	proxyReq, err := http.NewRequest(req.Method, proxyURL.String(), req.Body)
+@@ -103,17 +104,31 @@ func handleHTTP(stream io.Writer, req *http.Request, target, tunnelName string)
+ 		writeHTTPError(stream, http.StatusInternalServerError, "bad request")
+ 		return
+ 	}
++	if req.ContentLength > 0 {
++		proxyReq.ContentLength = req.ContentLength // 保持 Content-Length 语义，不退化为 chunked
++	}
+ 	copyHeaders(proxyReq.Header, req.Header)
+ 
++	// 剥离外部可控的转发头，防止伪造内网 IP 白名单/审计；
++	// 真实来源 IP 只有网关知道，应由网关注入
++	proxyReq.Header.Del("X-Forwarded-For")
++	proxyReq.Header.Del("X-Real-IP")
++
+ 	// nginx 风格转发头
+-	proxyReq.Header.Set("X-Forwarded-For", getClientIP(req))
+-	proxyReq.Header.Set("X-Real-IP", getClientIP(req))
+ 	proxyReq.Header.Set("X-Forwarded-Host", req.Host)
+ 	proxyReq.Header.Set("X-Forwarded-Proto", scheme(req))
+ 	proxyReq.Header.Set("Host", targetURL.Host)
+ 	proxyReq.Header.Set("Connection", "close")
+ 
+-	client := &http.Client{Timeout: httpClientTimeout}
++	// 不能用 Client.Timeout 整体限时——它覆盖响应体读取，
++	// 超过时限的大文件下载会被静默截断。这里只限时到响应头返回。
++	client := &http.Client{
++		Transport: &http.Transport{
++			DialContext:           (&net.Dialer{Timeout: backendDialTimeout}).DialContext,
++			TLSHandshakeTimeout:   backendDialTimeout,
++			ResponseHeaderTimeout: httpClientTimeout,
++		},
++	}
+ 	resp, err := client.Do(proxyReq)
+ 	if err != nil {
+ 		writeHTTPError(stream, http.StatusBadGateway, "backend error: "+err.Error())
+@@ -128,18 +143,41 @@ func handleHTTP(stream io.Writer, req *http.Request, target, tunnelName string)
+ 	}
+ 
+ 	buf := make([]byte, 512*1024)
+-	var respBytes int64
+-	respBytes, _ = io.CopyBuffer(stream, resp.Body, buf)
++	respBytes, copyErr := io.CopyBuffer(stream, resp.Body, buf)
++	if copyErr != nil {
++		// 复制中断 = 下游收到不完整响应，必须留痕
++		log.Printf("HTTP proxy %s: response copy aborted at %d bytes: %v", tunnelName, respBytes, copyErr)
++	}
+ 
++	var reqBytes int64
++	if bodyCounter != nil {
++		reqBytes = bodyCounter.n.Load()
++	}
+ 	if tunnelName != "" {
+ 		AddHTTPBytes(tunnelName, uint64(reqBytes), uint64(respBytes))
+ 	}
+ }
+ 
++// countingBody 流式计数请求体字节数（替代原先的整体 ReadAll 缓存）
++type countingBody struct {
++	rc io.ReadCloser
++	n  atomic.Int64
++}
++
++func (c *countingBody) Read(p []byte) (int, error) {
++	n, err := c.rc.Read(p)
++	c.n.Add(int64(n))
++	return n, err
++}
++
++func (c *countingBody) Close() error { return c.rc.Close() }
++
+ // writeResponseStart 写入 HTTP 响应行和 headers，为流式 body 传输做准备
+ func writeResponseStart(w io.Writer, resp *http.Response) error {
+ 	// 写入状态行：HTTP/1.1 206 Partial Content 或其他状态码
+-	status := fmt.Sprintf("HTTP/%d.%d %d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.StatusCode, resp.Status)
++	// resp.Status 自带状态码前缀（"404 Not Found"），剥掉避免写出 "404 404 Not Found"
++	status := fmt.Sprintf("HTTP/%d.%d %d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.StatusCode,
++		strings.TrimPrefix(resp.Status, strconv.Itoa(resp.StatusCode)+" "))
+ 	if _, err := io.WriteString(w, status); err != nil {
+ 		return err
+ 	}
+@@ -190,9 +228,11 @@ func handleWebSocket(stream io.ReadWriteCloser, req *http.Request, target, tunne
+ 	}
+ 	defer backendConn.Close()
+ 
++	// 剥离外部可控的转发头（同 handleHTTP，防伪造内网 IP）
++	req.Header.Del("X-Forwarded-For")
++	req.Header.Del("X-Real-IP")
++
+ 	// nginx 风格转发头
+-	req.Header.Set("X-Forwarded-For", getClientIP(req))
+-	req.Header.Set("X-Real-IP", getClientIP(req))
+ 	req.Header.Set("X-Forwarded-Host", req.Host)
+ 	req.Header.Set("X-Forwarded-Proto", wsScheme)
+ 	req.Header.Set("Host", targetURL.Host)
+@@ -323,17 +363,6 @@ func parseHost(rawURL string) (string, error) {
+ 	return u.Host, nil
+ }
+ 
+-func getClientIP(r *http.Request) string {
+-	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
+-		return strings.Split(ip, ",")[0]
+-	}
+-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
+-		return ip
+-	}
+-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+-	return ip
+-}
+-
+ func scheme(r *http.Request) string {
+ 	if r.URL.Scheme == "https" || r.Header.Get("X-Forwarded-Proto") == "https" {
+ 		return "https"
+diff --git a/internal/proxy/p2p/handler.go b/internal/proxy/p2p/handler.go
+index 0cbbc83..f004df8 100644
+--- a/internal/proxy/p2p/handler.go
++++ b/internal/proxy/p2p/handler.go
+@@ -110,7 +110,6 @@ func (h *Handler) closeCurrentSession() {
+ 	sess := h.sess
+ 	h.sess = nil
+ 	h.mu.Unlock()
+-	println("DBG closeCurrent sess_nil=", sess == nil)
+ 	if sess == nil {
+ 		return
+ 	}
+diff --git a/internal/proxy/ser2mq/mqtt.go b/internal/proxy/ser2mq/mqtt.go
+index 5c5db31..a2cc5e6 100644
+--- a/internal/proxy/ser2mq/mqtt.go
++++ b/internal/proxy/ser2mq/mqtt.go
+@@ -7,6 +7,8 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"net/url"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/eclipse/paho.mqtt.golang"
+@@ -52,6 +54,10 @@ type MQTTClient struct {
+ 	cfg      MQTTConfig
+ 	outTopic string
+ 	inTopic  string
++
++	mu          sync.Mutex
++	onReconnect func() // 重连成功后的补订阅回调
++	connected   atomic.Bool
+ }
+ 
+ // NewMQTTClient 创建并连接 MQTT 客户端
+@@ -70,6 +76,12 @@ func NewMQTTClient(ctx context.Context, cfg MQTTConfig, nodeID, tunnel string) (
+ 
+ 	portName := SanitizePortName(tunnel)
+ 
++	m := &MQTTClient{
++		cfg:      cfg,
++		outTopic: fmt.Sprintf("/mole/%s/serial/%s/out", nodeID, portName),
++		inTopic:  fmt.Sprintf("/mole/%s/serial/%s/in", nodeID, portName),
++	}
++
+ 	opts := mqtt.NewClientOptions()
+ 	opts.AddBroker(fmt.Sprintf("tcp://%s", u.Host))
+ 
+@@ -97,21 +109,41 @@ func NewMQTTClient(ctx context.Context, cfg MQTTConfig, nodeID, tunnel string) (
+ 		log.Printf("mqtt [%s] connection lost: %v", tunnel, err)
+ 	})
+ 
++	// CleanSession=true 下自动重连会丢失 broker 侧订阅，重连成功必须补订阅
++	opts.OnConnect = func(_ mqtt.Client) {
++		if !m.connected.Swap(true) {
++			return // 首连：由调用方显式订阅
++		}
++		m.mu.Lock()
++		fn := m.onReconnect
++		m.mu.Unlock()
++		if fn != nil {
++			go fn()
++		}
++	}
++
+ 	client := mqtt.NewClient(opts)
++	m.client = client
+ 	if token := client.Connect(); token.WaitTimeout(10 * time.Second) {
+ 		if token.Error() != nil {
++			client.Disconnect(100)
+ 			return nil, fmt.Errorf("mqtt connect: %w", token.Error())
+ 		}
+ 	} else {
++		// 超时必须终止半途的 client，否则 ConnectRetry 的重试循环永久残留，
++		// 且每次失败重试都会再泄漏一个
++		client.Disconnect(100)
+ 		return nil, fmt.Errorf("mqtt connect timeout")
+ 	}
+ 
+-	return &MQTTClient{
+-		client:   client,
+-		cfg:      cfg,
+-		outTopic: fmt.Sprintf("/mole/%s/serial/%s/out", nodeID, portName),
+-		inTopic:  fmt.Sprintf("/mole/%s/serial/%s/in", nodeID, portName),
+-	}, nil
++	return m, nil
++}
++
++// SetOnReconnect 注册重连成功后的回调（用于补订阅）
++func (m *MQTTClient) SetOnReconnect(fn func()) {
++	m.mu.Lock()
++	m.onReconnect = fn
++	m.mu.Unlock()
+ }
+ 
+ // Disconnect 断开连接
+diff --git a/internal/proxy/ser2mq/ser2mq.go b/internal/proxy/ser2mq/ser2mq.go
+index f1ac415..d2f1393 100644
+--- a/internal/proxy/ser2mq/ser2mq.go
++++ b/internal/proxy/ser2mq/ser2mq.go
+@@ -125,13 +125,18 @@ func (h *Ser2MQHandler) Stop() {
+ 		cancel()
+ 	}
+ 
+-	h.wg.Wait()
+-
++	// 必须先关串口再等读循环：阻塞在 serial.Read 上的 goroutine
++	// 只有串口 Close（库内部 closeSignal）才能唤醒，Wait 在前会死锁
+ 	h.mu.Lock()
+ 	if h.serial != nil {
+ 		h.serial.Close()
+ 		h.serial = nil
+ 	}
++	h.mu.Unlock()
++
++	h.wg.Wait()
++
++	h.mu.Lock()
+ 	h.crypto = nil
+ 	h.mu.Unlock()
+ 
+@@ -221,7 +226,13 @@ func (h *Ser2MQHandler) runSerialToMQTT() {
+ 		n, err := serial.Read(buf)
+ 		if err != nil || n == 0 {
+ 			if err != nil && !isTimeout(err) {
++				// 设备拔出等持续性错误会立即反复返回：退避防止日志刷屏+单核空转
+ 				log.Printf("ser2mq %s serial read error: %v", h.name, err)
++				select {
++				case <-h.ctx.Done():
++					return
++				case <-time.After(100 * time.Millisecond):
++				}
+ 			}
+ 			continue
+ 		}
+@@ -276,6 +287,16 @@ func (h *Ser2MQHandler) runMQTTToSerial() {
+ 		return
+ 	}
+ 
++	// paho 自动重连（CleanSession=true）后 broker 侧订阅已销毁，
++	// 必须在重连成功回调里补订阅，否则 MQTT→串口方向静默死亡
++	mqttCl.SetOnReconnect(func() {
++		if err := mqttCl.Subscribe(topic, func(payload []byte) {
++			h.handleMQTTMessage(crypto, serial, payload)
++		}); err != nil {
++			log.Printf("ser2mq %s resubscribe error: %v", h.name, err)
++		}
++	})
++
+ 	<-h.ctx.Done()
+ }
+ 
+diff --git a/internal/proxy/ser2mq/serial.go b/internal/proxy/ser2mq/serial.go
+index 4cae6b3..250dd62 100644
+--- a/internal/proxy/ser2mq/serial.go
++++ b/internal/proxy/ser2mq/serial.go
+@@ -106,15 +106,20 @@ func OpenSerial(cfg SerialConfig) (SerialConn, error) {
+ 		return nil, err
+ 	}
+ 
++	// 存量 Para 可能缺 timeout 字段（零值）：go.bug.st 默认阻塞读（VMIN=1 无限期），
++	// 串口空闲时读循环永久卡死，Stop() 的 wg.Wait() 会在 serial.Close() 之前死锁。
++	// 与 ser2net 的 Validate 强制 timeout>0 同理，这里回退到默认值。
++	if cfg.Timeout <= 0 {
++		cfg.Timeout = DefaultSerialConfig().Timeout
++	}
++
+ 	mode := cfg.toMode()
+ 	port, err := serial.Open(cfg.Port, mode)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("open serial %s: %w", cfg.Port, err)
+ 	}
+ 
+-	if cfg.Timeout > 0 {
+-		port.SetReadTimeout(time.Duration(cfg.Timeout) * time.Millisecond)
+-	}
++	port.SetReadTimeout(time.Duration(cfg.Timeout) * time.Millisecond)
+ 
+ 	return &serialConn{port: port, cfg: cfg}, nil
+ }
+diff --git a/internal/proxy/ser2net/handler.go b/internal/proxy/ser2net/handler.go
+index db2aa43..d44afd1 100644
+--- a/internal/proxy/ser2net/handler.go
++++ b/internal/proxy/ser2net/handler.go
+@@ -126,12 +126,16 @@ func (h *Handler) Stats() Stats {
+ 	}
+ 	clients := int(h.clients.Load())
+ 	running := h.running.Load()
++	// h.serial 由运行中 goroutine 的 cleanup 经 writeMu 置空，Stats 必须持锁读取
++	h.writeMu.Lock()
++	serialOpen := h.serial != nil
++	h.writeMu.Unlock()
+ 	return Stats{
+ 		Name:       h.name,
+ 		Type:       h.typ,
+ 		Mode:       h.cfg.Mode,
+ 		Running:    running,
+-		SerialOpen: h.serial != nil,
++		SerialOpen: serialOpen,
+ 		SerialPort: h.cfg.Serial.Port,
+ 		Address:    h.cfg.Address,
+ 		Clients:    clients,
+diff --git a/internal/proxy/tcp.go b/internal/proxy/tcp.go
+index aabec60..72e5d84 100644
+--- a/internal/proxy/tcp.go
++++ b/internal/proxy/tcp.go
+@@ -12,15 +12,23 @@ import (
+ const rawDialTimeout = 10 * time.Second
+ 
+ // HandleRawStream 处理 TCP/UDP 原始数据转发
+-func HandleRawStream(stream io.ReadWriteCloser, br *bufio.Reader, findTarget func() string, tunnelName string) {
+-	target := findTarget()
++// findTarget 返回 (后端地址, 网络)；network 为 "udp" 时按 UDP 语义桥接
++// （与服务端约定一致：单次 smux 写 ≈ 单个数据报，≤32KB）
++func HandleRawStream(stream io.ReadWriteCloser, br *bufio.Reader, findTarget func() (string, string), tunnelName string) {
++	target, network := findTarget()
+ 	if target == "" {
+ 		return
+ 	}
+ 
+-	backendConn, err := net.DialTimeout("tcp", target, rawDialTimeout)
++	var backendConn net.Conn
++	var err error
++	if network == "udp" {
++		backendConn, err = dialUDPBackend(target, rawDialTimeout)
++	} else {
++		backendConn, err = net.DialTimeout("tcp", target, rawDialTimeout)
++	}
+ 	if err != nil {
+-		log.Printf("Dial backend %s failed: %v", target, err)
++		log.Printf("Dial %s backend %s failed: %v", network, target, err)
+ 		return
+ 	}
+ 	defer backendConn.Close()
+@@ -31,8 +39,12 @@ func HandleRawStream(stream io.ReadWriteCloser, br *bufio.Reader, findTarget fun
+ 		tcpConn.SetNoDelay(true)
+ 	}
+ 
+-	bufA := make([]byte, 1024*1024) // 1MB
+-	bufB := make([]byte, 1024*1024)
++	bufSize := 1024 * 1024 // 1MB
++	if network == "udp" {
++		bufSize = 65507 // UDP 数据报上限，避免 Write 报 message too long
++	}
++	bufA := make([]byte, bufSize)
++	bufB := make([]byte, bufSize)
+ 	// 任一侧 io.Copy 结束即解除双方阻塞，避免半关/空闲连接导致另一侧永久挂起
+ 	// （否则 HandleRawStream 永不返回，backend fd + smux stream + buffer + goroutine 全部泄漏）
+ 	done := make(chan struct{})
+@@ -69,3 +81,15 @@ func HandleRawStream(stream io.ReadWriteCloser, br *bufio.Reader, findTarget fun
+ 
+ 	RecordTCPBytes(tunnelName, tcpIn, tcpOut)
+ }
++
++// dialUDPBackend 建立到 UDP 后端的连接（connected UDP socket）：
++// 每次 Write 对应一个数据报、每次 Read 返回一个数据报，
++// 使 TCP 的双向 io.Copy 桥接结构可以原样复用
++func dialUDPBackend(target string, timeout time.Duration) (net.Conn, error) {
++	raddr, err := net.ResolveUDPAddr("udp", target)
++	if err != nil {
++		return nil, err
++	}
++	d := net.Dialer{Timeout: timeout}
++	return d.Dial("udp", raddr.String())
++}
+diff --git a/internal/proxy/vpn/process.go b/internal/proxy/vpn/process.go
+index 867a9bb..8866f26 100644
+--- a/internal/proxy/vpn/process.go
++++ b/internal/proxy/vpn/process.go
+@@ -43,6 +43,10 @@ type ProcessMgr struct {
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
+ 	wg     sync.WaitGroup
++
++	// gen 启动代际：每次 Start 递增，用于淘汰上一代的后台探针
++	// （崩溃重启直接复用 Start，旧探针若不淘汰会永久泄漏）
++	gen int
+ }
+ 
+ // 全局进程管理器映射（用于互斥检查）
+@@ -97,6 +101,14 @@ func NewProcessMgr(name string, cfg Config) (*ProcessMgr, error) {
+ 	return pm, nil
+ }
+ 
++// 消费点默认值：服务端存储的 Para 可能缺省生命周期/日志字段（零值），
++// 直接使用会导致"开了重启却永不重启 / 0 宽限强杀 / 环形缓冲死循环"
++const (
++	defaultMaxRestarts    = 3
++	defaultQuitGrace      = 10
++	defaultLogBufferSize  = 64 << 10
++)
++
+ // Start 启动进程
+ func (pm *ProcessMgr) Start(ctx context.Context) error {
+ 	pm.mu.Lock()
+@@ -105,6 +117,8 @@ func (pm *ProcessMgr) Start(ctx context.Context) error {
+ 		return fmt.Errorf("process already running")
+ 	}
+ 	pm.ctx, pm.cancel = context.WithCancel(ctx)
++	pm.gen++
++	gen := pm.gen
+ 	pm.running = true
+ 	pm.clearError()
+ 	pm.mu.Unlock()
+@@ -139,6 +153,14 @@ func (pm *ProcessMgr) Start(ctx context.Context) error {
+ 	pm.cmd = cmd
+ 	pm.mu.Unlock()
+ 
++	// 日志管道必须在 Start() 之前创建：Start 之后调用恒报
++	// "exec: StdoutPipe after process started"，导致日志捕获整体失效
++	var stdoutPipe, stderrPipe io.ReadCloser
++	if pm.cfg.Log.Capture {
++		stdoutPipe, _ = cmd.StdoutPipe()
++		stderrPipe, _ = cmd.StderrPipe()
++	}
++
+ 	// 启动进程
+ 	log.Printf("vpn-manager: launching process for %s", pm.name)
+ 	if err := pm.cmd.Start(); err != nil {
+@@ -162,17 +184,7 @@ func (pm *ProcessMgr) Start(ctx context.Context) error {
+ 		pm.mu.Lock()
+ 		pm.vntClient = NewVNTClient(port)
+ 		pm.mu.Unlock()
+-		go pm.healthProbe()
+-	}
+-
+-	// 如果需要捕获输出
+-	if pm.cfg.Log.Capture {
+-		if stdout, err := pm.cmd.StdoutPipe(); err == nil {
+-			go pm.copyOutput(stdout)
+-		}
+-		if stderr, err := pm.cmd.StderrPipe(); err == nil {
+-			go pm.copyOutput(stderr)
+-		}
++		go pm.healthProbe(pm.ctx, gen)
+ 	}
+ 
+ 	// 等待进程退出
+@@ -183,7 +195,15 @@ func (pm *ProcessMgr) Start(ctx context.Context) error {
+ 		pm.handleExit(err)
+ 	}()
+ 
+-	log.Printf("vpn-manager %s started (pid: %d)", pm.name, pm.process.Pid)
++	// 输出复制在 Start 之后启动（管道在此之前没有写入端，Read 会阻塞）
++	if stdoutPipe != nil {
++		go pm.copyOutput(stdoutPipe)
++	}
++	if stderrPipe != nil {
++		go pm.copyOutput(stderrPipe)
++	}
++
++	log.Printf("vpn-manager %s started (pid: %d)", pm.name, cmd.Process.Pid)
+ 	return nil
+ }
+ 
+@@ -201,11 +221,20 @@ func (pm *ProcessMgr) Stop() {
+ 	pm.mu.Unlock()
+ 
+ 	// 尝试优雅退出
+-	if pm.process != nil {
++	// pm.process 由 handleExit 重启路径持锁置 nil，必须持锁快照（与 Start 的写入同步）
++	pm.mu.Lock()
++	process := pm.process
++	quitGrace := pm.cfg.Watchdog.QuitGrace
++	if quitGrace <= 0 {
++		quitGrace = defaultQuitGrace // 0 宽限 = SIGTERM 后立即强杀
++	}
++	pm.mu.Unlock()
++
++	if process != nil {
+ 		// 使用平台相关的优雅停止方式
+ 		// Windows: 使用 Kill (由于 CREATE_NEW_PROCESS_GROUP)
+ 		// Unix/Linux/macOS: 使用 SIGTERM
+-		if err := StopProcess(pm.process); err != nil {
++		if err := StopProcess(process); err != nil {
+ 			log.Printf("vpn-manager %s stop warning: %v", pm.name, err)
+ 		}
+ 
+@@ -218,10 +247,10 @@ func (pm *ProcessMgr) Stop() {
+ 
+ 		select {
+ 		case <-done:
+-		case <-time.After(time.Duration(pm.cfg.Watchdog.QuitGrace) * time.Second):
++		case <-time.After(time.Duration(quitGrace) * time.Second):
+ 			// 超时，强制 kill
+ 			log.Printf("vpn-manager %s timeout, force kill", pm.name)
+-			pm.process.Kill()
++			process.Kill()
+ 		}
+ 	}
+ 
+@@ -345,21 +374,24 @@ func (pm *ProcessMgr) clearError() {
+ 	pm.lastErrorTime = 0
+ }
+ 
+-// healthProbe 后台探针：检查 vnt-cli REST API 是否可达
+-func (pm *ProcessMgr) healthProbe() {
++// healthProbe 后台探针：检查 vnt-cli REST API 是否可达。
++// ctx 为所属代际的 ctx；gen 与当前代际不符（已被新一轮 Start 取代）时退出，
++// 防止崩溃重启后旧探针永久泄漏
++func (pm *ProcessMgr) healthProbe(ctx context.Context, gen int) {
+ 	consecutiveOK := 0
+ 	for {
+ 		select {
+-		case <-pm.ctx.Done():
++		case <-ctx.Done():
+ 			return
+ 		default:
+ 		}
+ 
+ 		pm.mu.RLock()
+ 		client := pm.vntClient
++		currentGen := pm.gen
+ 		pm.mu.RUnlock()
+ 
+-		if client == nil {
++		if client == nil || currentGen != gen {
+ 			return
+ 		}
+ 
+@@ -462,18 +494,29 @@ func (pm *ProcessMgr) handleExit(err error) {
+ 	log.Printf("vpn-manager %s crashed (exit: %d, signal: %v, crash #%d)",
+ 		pm.name, exitCode, sig, pm.crashCount)
+ 
+-	// 检查是否需要自动重启
+-	if pm.cfg.Lifecycle.RestartOnCrash && pm.crashCount <= pm.cfg.Lifecycle.MaxRestarts {
++	// 检查是否需要自动重启（Para 缺省 max_restarts 时为 0，
++	// 会让 restart_on_crash=true 一次都不重启，回退到默认值）
++	maxRestarts := pm.cfg.Lifecycle.MaxRestarts
++	if maxRestarts <= 0 {
++		maxRestarts = defaultMaxRestarts
++	}
++	if pm.cfg.Lifecycle.RestartOnCrash && pm.crashCount <= maxRestarts {
+ 		pm.mu.Unlock()
+ 		time.Sleep(time.Duration(pm.cfg.Lifecycle.RestartDelay) * time.Second)
+ 		pm.mu.Lock()
+ 
++		// 睡眠期间可能已被 Stop()（running 已翻转）：不得复活进程，
++		// 否则产生"已停止仍在运行"的孤儿 VPN 进程
++		if !pm.running {
++			return
++		}
++
+ 		// 重新启动
+ 		pm.process = nil
+ 		pm.mu.Unlock()
+ 		pm.Start(pm.ctx)
+ 		pm.mu.Lock()
+-	} else if pm.crashCount > pm.cfg.Lifecycle.MaxRestarts {
++	} else if pm.crashCount > maxRestarts {
+ 		log.Printf("vpn-manager %s reached max restarts (%d), stopping",
+ 			pm.name, pm.cfg.Lifecycle.MaxRestarts)
+ 		pm.running = false
+@@ -501,13 +544,18 @@ func (pm *ProcessMgr) copyOutput(r io.Reader) {
+ 
+ // circularBuffer 环形缓冲区
+ type circularBuffer struct {
+-	buf    []byte
+-	size   int
+-	write  int
+-	mu     sync.Mutex
++	buf   []byte
++	size  int
++	write int
++	full  bool // 是否已环绕（环绕后 write<size 不代表未写满）
++	mu    sync.Mutex
+ }
+ 
+ func newCircularBuffer(size int) *circularBuffer {
++	if size <= 0 {
++		// Para 缺省 max_size 时为 0：size=0 会让 Write 死循环（toWrite 恒为 0）
++		size = defaultLogBufferSize
++	}
+ 	return &circularBuffer{
+ 		buf:  make([]byte, size),
+ 		size: size,
+@@ -523,6 +571,7 @@ func (cb *circularBuffer) Write(p []byte) (n int, err error) {
+ 		if remain == 0 {
+ 			cb.write = 0
+ 			remain = cb.size
++			cb.full = true
+ 		}
+ 		toWrite := len(p)
+ 		if toWrite > remain {
+@@ -540,11 +589,12 @@ func (cb *circularBuffer) Bytes() []byte {
+ 	cb.mu.Lock()
+ 	defer cb.mu.Unlock()
+ 
+-	if cb.write < cb.size {
++	if !cb.full {
+ 		return cb.buf[:cb.write]
+ 	}
+-	// 返回最后 size 字节
+-	result := make([]byte, cb.size)
+-	copy(result, cb.buf[cb.write-cb.size:cb.write])
++	// 环绕后按逻辑顺序线性化：旧段 [write:] 在前，新段 [:write] 在后
++	result := make([]byte, 0, cb.size)
++	result = append(result, cb.buf[cb.write:]...)
++	result = append(result, cb.buf[:cb.write]...)
+ 	return result
+ }
+diff --git a/internal/proxy/webssh/handler.go b/internal/proxy/webssh/handler.go
+index f71166a..2042e76 100644
+--- a/internal/proxy/webssh/handler.go
++++ b/internal/proxy/webssh/handler.go
+@@ -200,15 +200,18 @@ func (h *Handler) HandleStream(stream io.ReadWriteCloser) {
+ 	slog.Info("webssh session closed", "name", h.name)
+ }
+ 
++// sshKeepaliveTimeout 复用探测的上限：SendRequest 在对端静默丢包（DROP/掉电）
++// 时可阻塞数分钟，期间持有 sshMu 会冻结同隧道所有新会话，故必须限时
++const sshKeepaliveTimeout = 10 * time.Second
++
+ // getSSHClient 获取或创建 SSH 连接（带连接池复用）
+ func (h *Handler) getSSHClient() (*ssh.Client, error) {
+ 	h.sshMu.Lock()
+ 	defer h.sshMu.Unlock()
+ 
+ 	if h.sshClient != nil {
+-		// 检查连接是否仍然存活
+-		_, _, err := h.sshClient.SendRequest("keepalive@openssh.com", true, nil)
+-		if err == nil {
++		// 检查连接是否仍然存活（限时探测）
++		if h.sshProbeAlive() {
+ 			return h.sshClient, nil
+ 		}
+ 		h.sshClient.Close()
+@@ -223,6 +226,24 @@ func (h *Handler) getSSHClient() (*ssh.Client, error) {
+ 	return client, nil
+ }
+ 
++// sshProbeAlive 限时发送 keepalive 探测；超时视为连接已死。
++// 超时的真探测 goroutine 仍阻塞在 SendRequest 上，关闭连接将其解除。
++func (h *Handler) sshProbeAlive() bool {
++	client := h.sshClient
++	alive := make(chan error, 1)
++	go func() {
++		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
++		alive <- err
++	}()
++	select {
++	case err := <-alive:
++		return err == nil
++	case <-time.After(sshKeepaliveTimeout):
++		go client.Close()
++		return false
++	}
++}
++
+ // dialSSH 建立新的 SSH 连接
+ func (h *Handler) dialSSH() (*ssh.Client, error) {
+ 	hostKeyCallback := h.buildHostKeyCallback()
+diff --git a/internal/proxy/webssh/handler_sftp.go b/internal/proxy/webssh/handler_sftp.go
+index 2b744e9..211a055 100644
+--- a/internal/proxy/webssh/handler_sftp.go
++++ b/internal/proxy/webssh/handler_sftp.go
+@@ -156,16 +156,36 @@ func (h *Handler) handleFileListReq(payload []byte, sw *mutexWriter) {
+ 		return entries[i].Name < entries[j].Name
+ 	})
+ 
+-	resp, _ := json.Marshal(map[string]any{
+-		"path":  path,
+-		"home":  home,
+-		"files": entries,
+-	})
++	resp := sftpMarshalFileList(path, home, entries)
+ 	sw.mu.Lock()
+ 	defer sw.mu.Unlock()
+ 	writeWebSSHMsg(sw.w, msgFileListResp, resp)
+ }
+ 
++// maxSFTPListPayload 单条消息的 payload 上限（协议 [type 1B][len 2B BE]，len 为 uint16）
++const maxSFTPListPayload = 65535
++
++// sftpMarshalFileList 序列化目录列表；超过消息上限时按比例截断条目并标记 truncated。
++// 不截断会导致 writeWebSSHMsg 拒发整个响应，前端文件面板永久挂起。
++func sftpMarshalFileList(path, home string, entries []fileEntry) []byte {
++	build := func(files []fileEntry, truncated bool) ([]byte, error) {
++		m := map[string]any{"path": path, "home": home, "files": files}
++		if truncated {
++			m["truncated"] = true
++		}
++		return json.Marshal(m)
++	}
++	resp, err := build(entries, false)
++	for err == nil && len(resp) > maxSFTPListPayload && len(entries) > 1 {
++		entries = entries[:len(entries)*3/4]
++		resp, err = build(entries, true)
++	}
++	if err != nil {
++		return nil
++	}
++	return resp
++}
++
+ // handleFileUploadReq 处理上传开始请求，返回打开的 SFTP 文件
+ func (h *Handler) handleFileUploadReq(payload []byte, sw *mutexWriter) *sftp.File {
+ 	var req struct {
+diff --git a/internal/transport/dialer.go b/internal/transport/dialer.go
+index 35f5624..ed2592d 100644
+--- a/internal/transport/dialer.go
++++ b/internal/transport/dialer.go
+@@ -10,6 +10,7 @@ import (
+ 	"log"
+ 	"net"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/xtaci/smux"
+@@ -62,10 +63,14 @@ func DefaultDialer(tlsCfg *TLSConfig) DialFunc {
+ }
+ 
+ // SessionManager 管理 smux 会话生命周期
++// session/conn 由 Connect（重连循环）、Close（远程重启/SIGINT）并发读写，
++// 必须持 mu 访问；closed 防止 Close 之后在途的 Connect 发布"幽灵会话"
+ type SessionManager struct {
+-	dial    DialFunc
+-	session *smux.Session
+-	conn    net.Conn
++	mu           sync.Mutex
++	dial         DialFunc
++	session      *smux.Session
++	conn         net.Conn
++	closed       bool
+ 	smuxOverride *smux.Config
+ }
+ 
+@@ -75,11 +80,21 @@ func NewSessionManager(dial DialFunc) *SessionManager {
+ }
+ 
+ func (sm *SessionManager) SetSmuxOverride(cfg *smux.Config) {
++	sm.mu.Lock()
++	defer sm.mu.Unlock()
+ 	sm.smuxOverride = cfg
+ }
+ 
+ // Connect 连接服务器、执行认证、建立 smux 会话
+ func (sm *SessionManager) Connect(ctx context.Context, addr, token string) error {
++	sm.mu.Lock()
++	if sm.closed {
++		sm.mu.Unlock()
++		return fmt.Errorf("session manager closed")
++	}
++	smuxOverride := sm.smuxOverride
++	sm.mu.Unlock()
++
+ 	conn, err := sm.dial(ctx, addr)
+ 	if err != nil {
+ 		return fmt.Errorf("dial %s: %w", addr, err)
+@@ -105,8 +120,8 @@ func (sm *SessionManager) Connect(ctx context.Context, addr, token string) error
+ 		MaxReceiveBuffer:  SmuxMaxReceiveBuffer,
+ 		MaxStreamBuffer:   SmuxMaxStreamBuffer,
+ 	}
+-	if sm.smuxOverride != nil {
+-		smuxCfg = sm.smuxOverride
++	if smuxOverride != nil {
++		smuxCfg = smuxOverride
+ 	}
+ 	session, err := smux.Client(sessionConn, smuxCfg)
+ 	if err != nil {
+@@ -114,23 +129,40 @@ func (sm *SessionManager) Connect(ctx context.Context, addr, token string) error
+ 		return fmt.Errorf("smux client: %w", err)
+ 	}
+ 
++	// 发布前复查：Close 可能发生在 dial/auth 握手期间（如桌面端切换节点），
++	// 此时必须丢弃新会话，否则旧客户端会以幽灵会话抢占节点注册
++	sm.mu.Lock()
++	if sm.closed {
++		sm.mu.Unlock()
++		session.Close()
++		conn.Close()
++		return fmt.Errorf("session manager closed during connect")
++	}
+ 	sm.conn = conn
+ 	sm.session = session
++	sm.mu.Unlock()
+ 	return nil
+ }
+ 
+ // Session 返回当前 smux 会话
+ func (sm *SessionManager) Session() *smux.Session {
++	sm.mu.Lock()
++	defer sm.mu.Unlock()
+ 	return sm.session
+ }
+ 
+ // IsConnected 返回会话是否存活
+ func (sm *SessionManager) IsConnected() bool {
++	sm.mu.Lock()
++	defer sm.mu.Unlock()
+ 	return sm.session != nil && !sm.session.IsClosed()
+ }
+ 
+ // Close 关闭会话和底层连接
+ func (sm *SessionManager) Close() {
++	sm.mu.Lock()
++	defer sm.mu.Unlock()
++	sm.closed = true
+ 	if sm.session != nil {
+ 		sm.session.Close()
+ 		sm.session = nil
+diff --git a/internal/transport/ws_kcp_dialer.go b/internal/transport/ws_kcp_dialer.go
+index 8049597..36ce7a4 100644
+--- a/internal/transport/ws_kcp_dialer.go
++++ b/internal/transport/ws_kcp_dialer.go
+@@ -34,6 +34,9 @@ func NewWSDialer(cfg WSDialerConfig) DialFunc {
+ 			url = addr
+ 			if strings.HasPrefix(addr, "wss://") && tlsConfig == nil {
+ 				tlsConfig = &tls.Config{InsecureSkipVerify: true}
++				// 配置未启用 tls 时对 wss:// 只能跳过证书校验（兼容自签名部署），
++				// 但必须让用户知情：该连接可被中间人窃取（含节点 token）
++				log.Printf("警告: %s 为 wss:// 地址但配置未启用 tls，已跳过证书校验（存在中间人风险）", addr)
+ 			}
+ 		} else {
+ 			scheme := "ws"
+diff --git a/tunnel.go b/tunnel.go
+index c5d9ed1..7adf33b 100644
+--- a/tunnel.go
++++ b/tunnel.go
+@@ -3,6 +3,7 @@ package moleAgent_client
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"strings"
+ 
+ 	"moleAgent_client/internal/protocol"
+ )
+@@ -26,12 +27,13 @@ const (
+ // Tunnel 隧道配置（统一类型，替代原 tunnelConfig 和 protocol.Tunnel 两套定义）
+ type Tunnel struct {
+ 	Name       string          `json:"name"`
+-	Type       TunnelType     `json:"type"`
++	Type       TunnelType      `json:"type"`
+ 	Target     string          `json:"target"`
+ 	Domain     string          `json:"domain,omitempty"`
+-	ListenPort int            `json:"listen_port,omitempty"`
++	ListenPort int             `json:"listen_port,omitempty"`
+ 	Enabled    *bool           `json:"enabled,omitempty"` // 启用开关，nil/true=启用，false=禁用
+ 	Para       json.RawMessage `json:"para,omitempty"`    // 扩展配置（ser2mq/vpn-manager 等）
++	RateLimit  json.RawMessage `json:"rate_limit,omitempty"` // 服务端限速配置，原样透传（防止本地变更全量回传时清空服务端限速）
+ }
+ 
+ // IsEnabled 返回隧道是否启用。零值（nil）视为启用，兼容旧数据。
+@@ -49,6 +51,11 @@ func (t Tunnel) Validate() error {
+ 	if t.Name == "" {
+ 		return fmt.Errorf("tunnel name is required")
+ 	}
++	// 名称会进入 TCP/UDP/WebSSH 代理头（\x00<name>\n，按首个 \n 定界），
++	// 含控制字符会使转发路由解析错位
++	if strings.ContainsAny(t.Name, "\x00\n\r") {
++		return fmt.Errorf("tunnel name must not contain \\x00, \\n or \\r")
++	}
+ 	switch t.Type {
+ 	case TunnelTypeHTTP, TunnelTypeHTTPS, TunnelTypeTCP, TunnelTypeUDP, TunnelTypeSer2MQ, TunnelTypeSer2TCP, TunnelTypeSer2UDP, TunnelTypeVPNMgr, TunnelTypeWebSSH, TunnelTypeP2P:
+ 	default:
+@@ -71,6 +78,7 @@ func (t Tunnel) toProtocol() protocol.Tunnel {
+ 		ListenPort: t.ListenPort,
+ 		Enabled:    t.Enabled,
+ 		Para:       t.Para,
++		RateLimit:  t.RateLimit,
+ 	}
+ }
+ 
+@@ -93,6 +101,7 @@ func fromProtocol(t protocol.Tunnel) Tunnel {
+ 		ListenPort: t.ListenPort,
+ 		Enabled:    t.Enabled,
+ 		Para:       t.Para,
++		RateLimit:  t.RateLimit,
+ 	}
+ }
+ 

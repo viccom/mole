@@ -1,0 +1,2159 @@
+diff --git a/cmd/moleagent-serv/main.go b/cmd/moleagent-serv/main.go
+index 1c9876e..2787965 100644
+--- a/cmd/moleagent-serv/main.go
++++ b/cmd/moleagent-serv/main.go
+@@ -157,6 +157,9 @@ func main() {
+ 	}
+ 	if token == "" {
+ 		token = "default-node-token-change-me"
++		// 该默认值在公开仓库中可查：不配置即等于向所有能访问控制端口的人开放节点注册
++		fmt.Fprintf(os.Stderr, "[WARN] node access token not configured (-nodetoken / MA_NODE_TOKEN); using the well-known default token — anyone can register nodes!\n")
++		slog.Warn("Node access token is the well-known default; set -nodetoken or MA_NODE_TOKEN to secure the control port")
+ 	}
+ 	var tlsConfig *tls.Config
+ 	if cfg.Server.TLS.Enabled {
+@@ -213,12 +216,6 @@ func main() {
+ 	controlSrv.SetOnNodeChange(func() {
+ 		gateway.RebuildIndex(context.Background())
+ 	})
+-	go func() {
+-		if err := controlSrv.Start(ctx); err != nil {
+-			slog.Error("Control server error", "error", err)
+-			cancel()
+-		}
+-	}()
+ 
+ 	// --- P2P 信令凭据签发（nat-exchange/* 专用，与用户体系隔离）---
+ 	p2pTokenSvc := service.NewP2PSignalTokenService(storage.NewP2PSignalTokenRepo(db))
+@@ -235,19 +232,44 @@ func main() {
+ 	}
+ 	controlSrv.SetOnNodeDisconnect(disconnectHandler)
+ 
+-	// --- 节点管理器 + 健康检查 ---
+-	go node.StartHealthCheck(ctx, nodeMgr, disconnectHandler)
+-
+ 	// --- 接入 Token 认证服务 ---
+ 	accessTokenRepo := storage.NewAccessTokenRepo(db)
+ 	nodeAccessAuth := service.NewAccessTokenAuthService(accessTokenRepo, token)
+ 	controlSrv.SetAuthenticator(nodeAccessAuth)
+ 
++	// 所有依赖注入完成后再启动监听：否则启动窗口内 authenticator/tunnelSvc
++	// 为 nil，连接会走明文 token 比对兜底、配置命令被静默丢弃
++	go func() {
++		if err := controlSrv.Start(ctx); err != nil {
++			slog.Error("Control server error", "error", err)
++			cancel()
++		}
++	}()
++
++	// --- 节点管理器 + 健康检查 ---
++	go node.StartHealthCheck(ctx, nodeMgr, disconnectHandler)
++
+ 	// --- MQTT Broker ---
+ 	var mqttBroker *mqtt.EmbeddedBroker
+ 	if cfg.MQTT.Enabled {
+ 		mqttBroker = mqtt.NewEmbeddedBroker(cfg.MQTT.TCPPort, cfg.MQTT.WSPort, authSvc, rbacEngine)
+ 		mqttBroker.SetP2PSignalTokenVerifier(p2pTokenSvc)
++		// 节点级 topic 归属仲裁：/mole/<nodeId>/... 只允许节点归属者
++		mqttBroker.SetTopicAuthorizer(func(userID, nodeID string) bool {
++			n, err := nodeRepo.GetByID(nodeID)
++			if err != nil || n == nil {
++				return false
++			}
++			if n.OwnerUserID == userID {
++				return true
++			}
++			if allowed, _ := rbacEngine.CheckPermission(userID, "*", "*"); allowed {
++				return true
++			}
++			return false
++		})
++		slog.Warn("MQTT listeners have no TLS support; broker credentials traverse the network in plaintext",
++			"tcpPort", cfg.MQTT.TCPPort, "wsPort", cfg.MQTT.WSPort)
+ 		go func() {
+ 			slog.Info("MQTT broker starting...")
+ 			if err := mqttBroker.Start(ctx); err != nil {
+@@ -314,6 +336,11 @@ func main() {
+ 		}
+ 	}
+ 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		// API 请求体上限：多数端点裸读 JSON（仅 Restart/Action 有限制），
++		// 无上限的单请求解码可被用来耗尽内存。16MB 远超管理面合法载荷
++		if r.Body != nil {
++			r.Body = http.MaxBytesReader(nil, r.Body, maxAPIBodyBytes)
++		}
+ 		if strings.HasPrefix(r.URL.Path, "/admin") {
+ 			spaHandler(adminFS, distDir, indexPath).ServeHTTP(w, r)
+ 			return
+@@ -325,8 +352,10 @@ func main() {
+ 		apiRouter.ServeHTTP(w, r)
+ 	})
+ 	apiSrv := &http.Server{
+-		Addr:    cfg.Server.APIPort,
+-		Handler: handler,
++		Addr:              cfg.Server.APIPort,
++		Handler:           handler,
++		ReadHeaderTimeout: 10 * time.Second, // slowloris 防护：头读取限时
++		IdleTimeout:       120 * time.Second,
+ 	}
+ 	go func() {
+ 		slog.Info("API server listening", "addr", cfg.Server.APIPort)
+@@ -376,6 +405,10 @@ func main() {
+ 	slog.Info("moleAgent_Serv stopped gracefully")
+ }
+ 
++// maxAPIBodyBytes API 请求体统一上限：多数端点裸读 JSON 且无任何
++// MaxBytesReader，单请求无界解码可被用来耗尽内存
++const maxAPIBodyBytes = 16 << 20 // 16MB
++
+ func buildAPIRouter(
+ 	mw *auth.AuthMiddleware,
+ 	apiLimiter *ratelimit.APILimiter,
+@@ -405,9 +438,12 @@ func buildAPIRouter(
+ 	// Handlers
+ 	authH := api.NewAuthHandler(authSvc)
+ 	userH := api.NewUserHandler(userRepo, rbacEngine, cfg.Auth.BcryptCost, nodeRepo, accessTokenRepo, nodeMgr)
++	userH.SetBindingRepos(feishuBindingRepo, dingtalkBindingRepo)
+ 	roleH := api.NewRoleHandler(roleRepo)
++	roleH.SetRBAC(rbacEngine)
+ 	nodeH := api.NewNodeHandler(nodeMgr, nodeRepo, tunnelSvc, controlSrv)
+ 	nodeH.SetP2PTokenRevoker(p2pTokens)
++	nodeH.SetEncryptor(tunnelEncryptor)
+ 	tunnelH := api.NewTunnelHandler(nodeMgr, tunnelSvc, gateway.Stats(), gatewayLimiter, tunnelEncryptor, controlSrv)
+ 	mqttH := api.NewMQTTHandler(mqttBroker)
+ 	sysH := api.NewSystemHandler(storage.DB(), cfg)
+diff --git a/internal/api/access_token_handler_test.go b/internal/api/access_token_handler_test.go
+index c3f73cd..5ca2052 100644
+--- a/internal/api/access_token_handler_test.go
++++ b/internal/api/access_token_handler_test.go
+@@ -46,6 +46,13 @@ func (m *mockAccessTokenRepo) GetByID(id string) (*core.AccessToken, error) {
+ 	return &c, nil
+ }
+ 
++func (m *mockAccessTokenRepo) TouchLastUsed(id string, ts time.Time) error {
++	if t, ok := m.tokens[id]; ok {
++		t.LastUsedAt = &ts
++	}
++	return nil
++}
++
+ func (m *mockAccessTokenRepo) GetByHash(hash string) (*core.AccessToken, error) {
+ 	id, ok := m.hashIdx[hash]
+ 	if !ok {
+diff --git a/internal/api/dingtalk_handler.go b/internal/api/dingtalk_handler.go
+index cc59b2f..6169cde 100644
+--- a/internal/api/dingtalk_handler.go
++++ b/internal/api/dingtalk_handler.go
+@@ -99,15 +99,25 @@ func (h *DingTalkHandler) Callback(w http.ResponseWriter, r *http.Request) {
+ 
+ 	binding, err := h.bindingRepo.GetByUnionID(userInfo.UnionID)
+ 	if err == nil && binding != nil {
++		// 已绑定分支必须校验用户状态（与密码登录/Bind 对称）：禁用账号凭残留
++		// 绑定仍可换取 JWT；用户已删除则绑定残留必须拒绝
++		userObj, uerr := h.userRepo.GetByID(binding.UserID)
++		if uerr != nil {
++			slog.Warn("DingTalk SSO login rejected: bound user no longer exists", "union_id", userInfo.UnionID, "userId", binding.UserID)
++			ResponseError(w, http.StatusUnauthorized, 401, "Bound account no longer exists")
++			return
++		}
++		if userObj.Status == core.UserStatusDisabled {
++			slog.Warn("DingTalk SSO login rejected: user disabled", "union_id", userInfo.UnionID, "userId", binding.UserID)
++			ResponseError(w, http.StatusUnauthorized, 401, "Account is disabled")
++			return
++		}
++
+ 		claims := &core.Claims{
+ 			UserID:   binding.UserID,
+-			Username: binding.UserID,
++			Username: userObj.Username,
+ 			Roles:    h.getRoleNames(binding.UserID),
+ 		}
+-		userObj, uerr := h.userRepo.GetByID(binding.UserID)
+-		if uerr == nil {
+-			claims.Username = userObj.Username
+-		}
+ 
+ 		token, exp, err := h.jwtMgr.GenerateToken(claims)
+ 		if err != nil {
+@@ -196,6 +206,13 @@ func (h *DingTalkHandler) Bind(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	// 身份侧唯一性检查（与 feishu Bind 对称）：repo 是双索引 upsert，
++	// 不查 union_id 侧则同一钉钉身份可被先后绑到两个账号
++	if identityBound, _ := h.bindingRepo.GetByUnionID(bindData.UnionID); identityBound != nil {
++		ResponseError(w, http.StatusConflict, 409, "This DingTalk identity is already bound to another account")
++		return
++	}
++
+ 	binding := &core.DingTalkBinding{
+ 		UnionID:   bindData.UnionID,
+ 		UserID:    user.ID,
+diff --git a/internal/api/feishu_handler.go b/internal/api/feishu_handler.go
+index 4f44183..ea91ae8 100644
+--- a/internal/api/feishu_handler.go
++++ b/internal/api/feishu_handler.go
+@@ -93,15 +93,24 @@ func (h *FeishuHandler) Callback(w http.ResponseWriter, r *http.Request) {
+ 
+ 	binding, err := h.bindingRepo.GetByOpenID(userInfo.OpenID)
+ 	if err == nil && binding != nil {
+-		claims := &core.Claims{
+-			UserID:   binding.UserID,
+-			Username: binding.UserID,
+-			Roles:    h.getRoleNames(binding.UserID),
++		// 已绑定分支必须与密码登录/Bind 分支对称地校验用户状态：
++		// 被禁用账号凭残留绑定仍可换取 24h JWT；用户已被删除则绑定残留必须拒绝
++		userObj, uerr := h.userRepo.GetByID(binding.UserID)
++		if uerr != nil {
++			slog.Warn("Feishu SSO login rejected: bound user no longer exists", "open_id", userInfo.OpenID, "userId", binding.UserID)
++			ResponseError(w, http.StatusUnauthorized, 401, "Bound account no longer exists")
++			return
++		}
++		if userObj.Status == core.UserStatusDisabled {
++			slog.Warn("Feishu SSO login rejected: user disabled", "open_id", userInfo.OpenID, "userId", binding.UserID)
++			ResponseError(w, http.StatusUnauthorized, 401, "Account is disabled")
++			return
+ 		}
+ 
+-		userObj, uerr := h.userRepo.GetByID(binding.UserID)
+-		if uerr == nil {
+-			claims.Username = userObj.Username
++		claims := &core.Claims{
++			UserID:   binding.UserID,
++			Username: userObj.Username,
++			Roles:    h.getRoleNames(binding.UserID),
+ 		}
+ 
+ 		token, exp, err := h.jwtMgr.GenerateToken(claims)
+@@ -121,12 +130,13 @@ func (h *FeishuHandler) Callback(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	bindToken, err := h.generateBindToken(userInfo)
+-	slog.Info("Feishu bind token generated", "token_prefix", bindToken[:8], "open_id", userInfo.OpenID)
+ 	if err != nil {
++		// err 检查必须在切片前：DB 写失败返回空串，bindToken[:8] 直接 panic
+ 		slog.Error("Failed to generate bind token", "error", err)
+ 		ResponseError(w, http.StatusInternalServerError, 500, "Internal error")
+ 		return
+ 	}
++	slog.Info("Feishu bind token generated", "token_prefix", bindToken[:8], "open_id", userInfo.OpenID)
+ 
+ 	ResponseOK(w, feishuCallbackResponse{
+ 		NeedBind:    true,
+@@ -191,6 +201,13 @@ func (h *FeishuHandler) Bind(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	// 身份侧唯一性检查：绑定 repo 是双索引 upsert，不查 open_id 侧则同一飞书
++	// 身份可被先后绑到两个账号（后者覆盖前者，违反一 open_id 一账户约束）
++	if identityBound, _ := h.bindingRepo.GetByOpenID(bindData.OpenID); identityBound != nil {
++		ResponseError(w, http.StatusConflict, 409, "This Feishu identity is already bound to another account")
++		return
++	}
++
+ 	binding := &core.FeishuBinding{
+ 		OpenID:     bindData.OpenID,
+ 		UserID:     user.ID,
+diff --git a/internal/api/node_handler.go b/internal/api/node_handler.go
+index 835e91f..1912a39 100644
+--- a/internal/api/node_handler.go
++++ b/internal/api/node_handler.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"moleAgent_Serv/internal/auth"
+ 	"moleAgent_Serv/internal/core"
++	"moleAgent_Serv/internal/crypto"
+ 	"moleAgent_Serv/internal/node"
+ )
+ 
+@@ -20,6 +21,13 @@ type NodeHandler struct {
+ 	// p2pRevoker 节点删除时级联吊销 p2p 信令凭据（main.go 注入 service 实现；
+ 	// nil = 跳过吊销）。独立小接口避免为窄关注点扩 core.TunnelConfigManager。
+ 	p2pRevoker P2PTokenRevoker
++	// encryptor webssh 凭证静态加密（与 TunnelHandler 同源注入；nil 跳过加密）
++	encryptor *crypto.SecretEncryptor
++}
++
++// SetEncryptor 注入 webssh 凭证加密器
++func (h *NodeHandler) SetEncryptor(enc *crypto.SecretEncryptor) {
++	h.encryptor = enc
+ }
+ 
+ type NodeControlServer interface {
+@@ -143,6 +151,22 @@ func (h *NodeHandler) Create(w http.ResponseWriter, r *http.Request) {
+ 		RateLimit: req.RateLimit,
+ 	}
+ 
++	// 内嵌隧道必须与 TunnelHandler.Create 同等校验+加密：这是唯一绕过
++	// TunnelConfigService 的落库入口，不设防则畸形 Para 与明文 SSH 凭证
++	// 直接进持久层（并在 List/Usage 回显）
++	for i := range node.Tunnels {
++		t := &node.Tunnels[i]
++		if t.Type == core.TunnelTypeWebSSH && len(t.Para) > 0 {
++			if err := validateWebSSHPara(t.Para); err != nil {
++				ResponseError(w, http.StatusBadRequest, 400, err.Error())
++				return
++			}
++			if h.encryptor != nil {
++				t.Para = encryptWebSSHPara(t.Para, h.encryptor)
++			}
++		}
++	}
++
+ 	// 绑定归属：管理员创建的节点归属 system，普通用户归属自己
+ 	claims := auth.GetClaims(r.Context())
+ 	if claims != nil {
+@@ -191,7 +215,11 @@ func (h *NodeHandler) Update(w http.ResponseWriter, r *http.Request) {
+ 		if nameChanged {
+ 			n.Name = req.Name
+ 		}
+-		n.RateLimit = req.RateLimit
++		// 部分更新语义与 Name 对齐：请求未携带时不覆盖，
++		// 否则仅改名也会清空运行态限速
++		if req.RateLimit != nil {
++			n.RateLimit = req.RateLimit
++		}
+ 	}); err != nil {
+ 		ResponseError(w, http.StatusNotFound, 404, "Node not found")
+ 		return
+@@ -217,11 +245,34 @@ func (h *NodeHandler) Update(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	// 隧道更新由 TunnelConfigService 负责持久化；仅在纯节点属性更新时直接持久化。
++	// 持久化以持久层记录为基线只改属性字段：把内存节点整体写回 repo 会把
++	// 隧道列表回滚成内存快照（推送失败历史造成内存缺隧道 → 已落库隧道被抹掉）
+ 	if req.Tunnels == nil && (nameChanged || req.RateLimit != nil) {
+-		if node, ok := h.nodeMgr.Get(r.Context(), id); ok {
+-			if err := h.nodeRepo.Update(node); err != nil {
++		if persisted, err := h.nodeRepo.GetByID(id); err == nil && persisted != nil {
++			if nameChanged {
++				persisted.Name = req.Name
++			}
++			if req.RateLimit != nil {
++				persisted.RateLimit = req.RateLimit
++			}
++			persisted.SysInfo = nil
++			persisted.ClientStatuses = nil
++			persisted.RTT = 0
++			if err := h.nodeRepo.Update(persisted); err != nil {
+ 				slog.Warn("Failed to persist node update", "error", err)
+ 			}
++		} else if existing, ok := h.nodeMgr.Get(r.Context(), id); ok {
++			// 尚无持久记录：以运行态骨架创建（隧道列表置空，等隧道路径落库）
++			cp := *existing
++			cp.Tunnels = nil
++			cp.SysInfo = nil
++			cp.ClientStatuses = nil
++			cp.RTT = 0
++			if err := h.nodeRepo.Create(&cp); err != nil {
++				slog.Warn("Failed to persist node create", "error", err)
++			}
++		}
++		if node, ok := h.nodeMgr.Get(r.Context(), id); ok {
+ 			ResponseOK(w, node)
+ 			return
+ 		}
+@@ -243,6 +294,19 @@ func (h *NodeHandler) Delete(w http.ResponseWriter, r *http.Request) {
+ 	if strings.HasSuffix(id, "/connection") {
+ 		id = strings.TrimSuffix(id, "/connection")
+ 		id = strings.TrimRight(id, "/")
++		// 归属校验：此分支与整节点删除共用入口和权限（nodes:delete），
++		// 缺失归属检查时可跨租户踢断任意在线节点（R 系列补 Delete 主路径时遗漏）
++		if node, ok := h.nodeMgr.Get(r.Context(), id); ok {
++			if !checkNodeOwnership(w, r, node) {
++				return
++			}
++		} else if h.nodeRepo != nil {
++			if persisted, err := h.nodeRepo.GetByID(id); err == nil && persisted != nil {
++				if !checkNodeOwnership(w, r, persisted) {
++					return
++				}
++			}
++		}
+ 		h.nodeMgr.Disconnect(r.Context(), id)
+ 		ResponseOK(w, "disconnected")
+ 		return
+@@ -273,7 +337,12 @@ func (h *NodeHandler) Delete(w http.ResponseWriter, r *http.Request) {
+ 	tunnels = append(tunnels, memoryTunnels...)
+ 	tunnels = append(tunnels, persistedTunnels...)
+ 	h.nodeMgr.Disconnect(r.Context(), id)
+-	h.nodeRepo.Delete(id)
++	if err := h.nodeRepo.Delete(id); err != nil {
++		// 删除失败仍回 "deleted" 会让节点在重启后复活，管理员毫无察觉
++		slog.Error("Failed to persist node delete", "nodeId", id, "error", err)
++		ResponseError(w, http.StatusInternalServerError, 500, "Failed to delete node")
++		return
++	}
+ 	// 节点删除后 (nodeID, tunnelName) 定位不到凭据，必须在此显式吊销（审查 #5）
+ 	if h.p2pRevoker != nil {
+ 		h.p2pRevoker.RevokeNodeP2PTokens(id, tunnels)
+diff --git a/internal/api/node_handler_test.go b/internal/api/node_handler_test.go
+index 257c316..c223f85 100644
+--- a/internal/api/node_handler_test.go
++++ b/internal/api/node_handler_test.go
+@@ -24,6 +24,10 @@ type testTunnelConfigManager struct {
+ 	replacedTuns []core.Tunnel
+ }
+ 
++func (m *testTunnelConfigManager) ActivateClientTunnels(ctx context.Context, nodeID string, tunnels []core.Tunnel) error {
++	return nil
++}
++
+ func newTestNodeRepo() *testNodeRepo {
+ 	return &testNodeRepo{nodes: make(map[string]*core.Node)}
+ }
+diff --git a/internal/api/resource_scope.go b/internal/api/resource_scope.go
+index 6dc000b..3f72147 100644
+--- a/internal/api/resource_scope.go
++++ b/internal/api/resource_scope.go
+@@ -11,6 +11,11 @@ func IsAdmin(claims *core.Claims) bool {
+ 	if claims == nil {
+ 		return false
+ 	}
++	// AccessKey 是中间件明文声明的 RBAC 全量旁路身份；资源归属层必须认识它，
++	// 否则该身份过了 RBAC 却被归属过滤挡成"什么都看不见、什么都改不了"
++	if claims.UserID == "access_key" {
++		return true
++	}
+ 	for _, role := range claims.Roles {
+ 		if role == "admin" {
+ 			return true
+diff --git a/internal/api/role_handler.go b/internal/api/role_handler.go
+index fe4ecd0..abf90dd 100644
+--- a/internal/api/role_handler.go
++++ b/internal/api/role_handler.go
+@@ -2,20 +2,28 @@ package api
+ 
+ import (
+ 	"encoding/json"
++	"log/slog"
+ 	"net/http"
+ 	"strings"
+ 
++	"moleAgent_Serv/internal/auth"
+ 	"moleAgent_Serv/internal/core"
+ )
+ 
+ type RoleHandler struct {
+ 	roleRepo core.RoleRepo
++	rbac     *auth.RBACEngine
+ }
+ 
+ func NewRoleHandler(roleRepo core.RoleRepo) *RoleHandler {
+ 	return &RoleHandler{roleRepo: roleRepo}
+ }
+ 
++// SetRBAC 注入权限引擎：权限变更的防自升级校验需要查询调用者当前权限
++func (h *RoleHandler) SetRBAC(rbac *auth.RBACEngine) {
++	h.rbac = rbac
++}
++
+ func (h *RoleHandler) List(w http.ResponseWriter, r *http.Request) {
+ 	roles, err := h.roleRepo.GetAll()
+ 	if err != nil {
+@@ -60,6 +68,11 @@ func (h *RoleHandler) Get(w http.ResponseWriter, r *http.Request) {
+ func (h *RoleHandler) Update(w http.ResponseWriter, r *http.Request) {
+ 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/roles/")
+ 	id = strings.TrimRight(id, "/")
++	if id == "admin" {
++		// 与 Delete 对称：admin 角色本身可被 roles:write 改写权限/改名为降级跳板
++		ResponseError(w, http.StatusForbidden, 403, "Cannot modify admin role")
++		return
++	}
+ 	role, err := h.roleRepo.GetByID(id)
+ 	if err != nil {
+ 		ResponseError(w, http.StatusNotFound, 404, "Role not found")
+@@ -70,6 +83,17 @@ func (h *RoleHandler) Update(w http.ResponseWriter, r *http.Request) {
+ 		ResponseError(w, http.StatusBadRequest, 400, "Invalid request body")
+ 		return
+ 	}
++	// 改角色权限 = 给该角色全部持有者授新权（含自己）：与"给用户授角需要
++	// users:admin"同一道门，否则 roles:write 持有者可把自己的角色改成 */*
++	if req.Permissions != nil && h.rbac != nil {
++		if claims := auth.GetClaims(r.Context()); claims != nil && !IsAdmin(claims) {
++			allowed, perr := h.rbac.CheckPermission(claims.UserID, "users", "admin")
++			if perr != nil || !allowed {
++				ResponseError(w, http.StatusForbidden, 403, "Forbidden: changing role permissions requires users:admin permission")
++				return
++			}
++		}
++	}
+ 	if req.Name != "" {
+ 		role.Name = req.Name
+ 	}
+@@ -79,7 +103,11 @@ func (h *RoleHandler) Update(w http.ResponseWriter, r *http.Request) {
+ 	if req.Permissions != nil {
+ 		role.Permissions = req.Permissions
+ 	}
+-	h.roleRepo.Update(role)
++	if err := h.roleRepo.Update(role); err != nil {
++		slog.Error("Failed to update role", "roleId", id, "error", err)
++		ResponseError(w, http.StatusInternalServerError, 500, "Failed to update role")
++		return
++	}
+ 	ResponseOK(w, role)
+ }
+ 
+@@ -90,7 +118,10 @@ func (h *RoleHandler) Delete(w http.ResponseWriter, r *http.Request) {
+ 		ResponseError(w, http.StatusForbidden, 403, "Cannot delete admin role")
+ 		return
+ 	}
+-	h.roleRepo.Delete(id)
++	if err := h.roleRepo.Delete(id); err != nil {
++		ResponseError(w, http.StatusInternalServerError, 500, "Failed to delete role")
++		return
++	}
+ 	ResponseOK(w, "deleted")
+ }
+ 
+diff --git a/internal/api/user_handler.go b/internal/api/user_handler.go
+index ec00e84..ff87abb 100644
+--- a/internal/api/user_handler.go
++++ b/internal/api/user_handler.go
+@@ -2,6 +2,7 @@ package api
+ 
+ import (
+ 	"encoding/json"
++	"errors"
+ 	"log/slog"
+ 	"net/http"
+ 	"strings"
+@@ -17,12 +18,25 @@ type UserHandler struct {
+ 	nodeRepo       core.NodeRepo
+ 	accessTokenRepo core.AccessTokenRepo
+ 	nodeMgr        core.NodeManager // 运行态节点管理器（同步归属）
++	feishuBindings core.FeishuBindingRepo
++	dingtalkBindings core.DingTalkBindingRepo
+ }
+ 
+ func NewUserHandler(userRepo core.UserRepo, rbac *auth.RBACEngine, bcryptCost int, nodeRepo core.NodeRepo, accessTokenRepo core.AccessTokenRepo, nodeMgr core.NodeManager) *UserHandler {
+ 	return &UserHandler{userRepo: userRepo, rbac: rbac, bcryptCost: bcryptCost, nodeRepo: nodeRepo, accessTokenRepo: accessTokenRepo, nodeMgr: nodeMgr}
+ }
+ 
++// SetBindingRepos 注入 SSO 绑定仓储（删除用户时级联解绑；nil 跳过）
++func (h *UserHandler) SetBindingRepos(feishu core.FeishuBindingRepo, dingtalk core.DingTalkBindingRepo) {
++	h.feishuBindings = feishu
++	h.dingtalkBindings = dingtalk
++}
++
++// reservedUserIDs 特权身份 ID 与真实用户共用同一命名空间：中间件对这些
++// UserID 有 RBAC 旁路（access_key）或归属语义（system），允许注册同名
++// 账号等于把旁路权限发给普通人
++var reservedUserIDs = map[string]bool{"access_key": true, "system": true}
++
+ func (h *UserHandler) List(w http.ResponseWriter, r *http.Request) {
+ 	users, err := h.userRepo.GetAll()
+ 	if err != nil {
+@@ -47,6 +61,10 @@ func (h *UserHandler) Create(w http.ResponseWriter, r *http.Request) {
+ 		ResponseError(w, http.StatusBadRequest, 400, "Username and password required")
+ 		return
+ 	}
++	if reservedUserIDs[req.Username] {
++		ResponseError(w, http.StatusConflict, 409, "Username is reserved")
++		return
++	}
+ 	if len(req.Password) < 8 {
+ 		ResponseError(w, http.StatusUnprocessableEntity, 422, "Password must be at least 8 characters")
+ 		return
+@@ -81,6 +99,18 @@ func (h *UserHandler) Create(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	// 分配角色
++	// 授角能力等价于 users:admin（专用路由 POST /users/{id}/roles/{roleId} 即以此
++	// 权限注册）：Create 内嵌的 RoleIDs 不能成为绕过它的后门（users:write → 管理员）
++	if len(req.RoleIDs) > 0 {
++		claims := auth.GetClaims(r.Context())
++		if claims != nil && !IsAdmin(claims) {
++			allowed, perr := h.rbac.CheckPermission(claims.UserID, "users", "admin")
++			if perr != nil || !allowed {
++				ResponseError(w, http.StatusForbidden, 403, "Forbidden: assigning roles requires users:admin permission")
++				return
++			}
++		}
++	}
+ 	for _, roleID := range req.RoleIDs {
+ 		if err := h.rbac.AssignRole(user.ID, roleID); err != nil {
+ 			slog.Warn("Failed to assign role", "userId", user.ID, "roleId", roleID, "error", err)
+@@ -143,19 +173,40 @@ func (h *UserHandler) Update(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	if req.Username != "" {
++	if req.Username != "" && req.Username != user.Username {
++		// 改名必须有唯一性/保留字校验：usernames 索引是无条件覆盖语义，
++		// 重名会让 GetByUsername 解析到本用户（他人登录被打断、身份映射劫持）
++		if reservedUserIDs[req.Username] {
++			ResponseError(w, http.StatusConflict, 409, "Username is reserved")
++			return
++		}
++		if _, err := h.userRepo.GetByUsername(req.Username); err == nil {
++			ResponseError(w, http.StatusConflict, 409, "Username already exists")
++			return
++		} else if !errors.Is(err, core.ErrUserNotFound) {
++			ResponseError(w, http.StatusInternalServerError, 500, "Failed to check username")
++			return
++		}
+ 		user.Username = req.Username
+ 	}
+ 	if req.Status != "" {
+ 		user.Status = core.UserStatus(req.Status)
+ 	}
+ 	if req.Password != "" {
++		if len(req.Password) < 8 {
++			ResponseError(w, http.StatusUnprocessableEntity, 422, "Password must be at least 8 characters")
++			return
++		}
+ 		hash, err := auth.HashPassword(req.Password, h.bcryptCost)
+ 		if err != nil {
+ 			ResponseError(w, http.StatusInternalServerError, 500, "Failed to hash password")
+ 			return
+ 		}
+-		h.userRepo.SetPasswordHash(id, hash)
++		// SetPasswordHash 失败必须中止：静默继续会谎报改密成功而旧密码仍有效
++		if err := h.userRepo.SetPasswordHash(id, hash); err != nil {
++			ResponseError(w, http.StatusInternalServerError, 500, "Failed to set password")
++			return
++		}
+ 	}
+ 
+ 	if err := h.userRepo.Update(user); err != nil {
+@@ -180,6 +231,19 @@ func (h *UserHandler) Delete(w http.ResponseWriter, r *http.Request) {
+ 
+ 	id := strings.TrimRight(path, "/")
+ 
++	// 级联处理 SSO 绑定：不清理则用户名回收后，原飞书/钉钉身份的 SSO 回调
++	// 会命中残留绑定、直接给同名的重建账号签发 JWT（账号接管）
++	if h.feishuBindings != nil {
++		if err := h.feishuBindings.DeleteByUserID(id); err == nil {
++			slog.Info("Deleted feishu binding for deleted user", "userId", id)
++		}
++	}
++	if h.dingtalkBindings != nil {
++		if err := h.dingtalkBindings.DeleteByUserID(id); err == nil {
++			slog.Info("Deleted dingtalk binding for deleted user", "userId", id)
++		}
++	}
++
+ 	// 级联处理：禁用该用户的 AccessToken，节点归属改为 system
+ 	if h.accessTokenRepo != nil {
+ 		tokens, err := h.accessTokenRepo.ListByUser(id)
+@@ -202,6 +266,10 @@ func (h *UserHandler) Delete(w http.ResponseWriter, r *http.Request) {
+ 			for _, n := range nodes {
+ 				if n.OwnerUserID == id {
+ 					n.OwnerUserID = "system"
++					// 落库前清运行态字段：这些字段不属于持久化契约
++					n.SysInfo = nil
++					n.ClientStatuses = nil
++					n.RTT = 0
+ 					if updateErr := h.nodeRepo.Update(n); updateErr != nil {
+ 						slog.Warn("Failed to reassign node owner", "nodeId", n.ID, "error", updateErr)
+ 					} else {
+@@ -305,6 +373,11 @@ func (h *UserHandler) resetPassword(w http.ResponseWriter, r *http.Request, user
+ 		ResponseError(w, http.StatusBadRequest, 400, "Invalid request body")
+ 		return
+ 	}
++	// 与 Create 对称的最小长度校验（1 位密码重置成功 = 弱口令入口）
++	if len(req.Password) < 8 {
++		ResponseError(w, http.StatusUnprocessableEntity, 422, "Password must be at least 8 characters")
++		return
++	}
+ 	hash, err := auth.HashPassword(req.Password, h.bcryptCost)
+ 	if err != nil {
+ 		ResponseError(w, http.StatusInternalServerError, 500, "Failed to hash password")
+diff --git a/internal/auth/middleware.go b/internal/auth/middleware.go
+index 3a7afc7..6bb5af2 100644
+--- a/internal/auth/middleware.go
++++ b/internal/auth/middleware.go
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
++	"crypto/subtle"
+ 	"encoding/json"
+ 	"net/http"
+ 	"strings"
+@@ -73,7 +74,7 @@ func (am *AuthMiddleware) RequirePermission(resource, action string) func(http.H
+ func (am *AuthMiddleware) authenticate(r *http.Request) (*core.Claims, bool) {
+ 	// 1. AccessKey
+ 	if key := r.Header.Get("W-Access-Key"); key != "" {
+-		if am.accessKey() != "" && key == am.accessKey() {
++		if ak := am.accessKey(); ak != "" && subtle.ConstantTimeCompare([]byte(key), []byte(ak)) == 1 {
+ 			return &core.Claims{UserID: "access_key", Username: "access_key"}, true
+ 		}
+ 	}
+diff --git a/internal/auth/service.go b/internal/auth/service.go
+index 8de8859..65897ca 100644
+--- a/internal/auth/service.go
++++ b/internal/auth/service.go
+@@ -98,6 +98,15 @@ func (s *AuthService) RefreshToken(tokenStr string) (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
++	// 必须复查用户当前状态：禁用/删除的用户若凭未过期 JWT 无限续期，
++	// "禁用账号" 形同虚设（服务端无会话吊销机制，refresh 是唯一收口点）
++	user, err := s.userRepo.GetByID(claims.UserID)
++	if err != nil {
++		return "", core.ErrUserNotFound
++	}
++	if user.Status == core.UserStatusDisabled {
++		return "", core.ErrUserDisabled
++	}
+ 	token, _, err := s.jwtMgr.GenerateToken(claims)
+ 	return token, err
+ }
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 53262b3..daa612f 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -1,6 +1,7 @@
+ package config
+ 
+ import (
++	"time"
+ 	"crypto/rand"
+ 	"encoding/hex"
+ 	"fmt"
+@@ -285,6 +286,18 @@ func (c *Config) validate() error {
+ 		return fmt.Errorf("bcrypt_cost must be between 4 and 31")
+ 	}
+ 
++	// jwt_expiry 是唯一不做格式校验的时间配置：parseExpiry 的静默 24h 兜底
++	// 会让 "30d"/"86400" 这类写法无声生效为默认值，签发策略与预期不符。
++	// 这里显式校验，把解析失败变成启动错误
++	if c.Auth.JWTExpiry != "" {
++		if _, err := time.ParseDuration(c.Auth.JWTExpiry); err != nil {
++			return fmt.Errorf("invalid auth.jwt_expiry %q: must be a Go duration (e.g. 24h, 30m), not %q-style values", c.Auth.JWTExpiry, c.Auth.JWTExpiry)
++		}
++		if d, _ := time.ParseDuration(c.Auth.JWTExpiry); d <= 0 {
++			return fmt.Errorf("auth.jwt_expiry must be positive")
++		}
++	}
++
+ 	if c.Server.TLS.Enabled {
+ 		if c.Server.TLS.CertFile == "" {
+ 			return fmt.Errorf("server.tls.cert_file is required when TLS is enabled")
+diff --git a/internal/core/ports.go b/internal/core/ports.go
+index 314335f..78cb805 100644
+--- a/internal/core/ports.go
++++ b/internal/core/ports.go
+@@ -2,6 +2,7 @@ package core
+ 
+ import (
+ 	"context"
++	"time"
+ )
+ 
+ // NodeManager 节点管理器接口
+@@ -30,6 +31,9 @@ type TunnelConfigManager interface {
+ 	ReplaceTunnels(ctx context.Context, nodeID string, tunnels []Tunnel) (TunnelChangeResult, error)
+ 	SyncFromClient(ctx context.Context, nodeID string, tunnels []Tunnel) error
+ 	LoadPersisted(ctx context.Context, nodeID string) ([]Tunnel, error)
++	// ActivateClientTunnels 仅激活客户端配置到运行态（不落库）：
++	// LoadPersisted 失败时注册流程的兜底，保证网关监听器不缺失
++	ActivateClientTunnels(ctx context.Context, nodeID string, tunnels []Tunnel) error
+ 	UpdateNodeRateLimit(ctx context.Context, nodeID string, rl *NodeRateLimit) error
+ 	BatchUpdateRateLimit(ctx context.Context, items []RateLimitItem) ([]TunnelChangeResult, error)
+ }
+@@ -118,6 +122,9 @@ type AccessTokenRepo interface {
+ 	ListByUser(userID string) ([]*AccessToken, error)
+ 	Update(token *AccessToken) error
+ 	Delete(id string) error
++	// TouchLastUsed 仅更新 last_used_at：必须重读最新记录后合并写入，
++	// 禁止用调用方持有的旧快照整记录回写（会把并发禁用/轮换无声回滚）
++	TouchLastUsed(id string, ts time.Time) error
+ }
+ 
+ // NodeAccessAuthenticator 节点接入认证接口
+diff --git a/internal/logging/logging.go b/internal/logging/logging.go
+index d27686d..683a7eb 100644
+--- a/internal/logging/logging.go
++++ b/internal/logging/logging.go
+@@ -1,6 +1,7 @@
+ package logging
+ 
+ import (
++	"fmt"
+ 	"context"
+ 	"io"
+ 	"log/slog"
+@@ -20,6 +21,10 @@ func Init(cfg config.LoggingConfig) *slog.Logger {
+ 
+ 	if cfg.Console.Enabled {
+ 		consoleOpts := &slog.HandlerOptions{Level: level}
++		if cfg.Console.Color && cfg.Format == "json" {
++			// 静默配置陷阱显式化：color 优先级高于 format，json 对控制台实际不生效
++			fmt.Fprintf(os.Stderr, "[WARN] logging.console.color=true overrides logging.format=json; console output stays colored text\n")
++		}
+ 		if cfg.Console.Color {
+ 			handlers = append(handlers, newColorTextHandler(os.Stdout, consoleOpts))
+ 		} else if cfg.Format == "json" {
+diff --git a/internal/mqtt/broker.go b/internal/mqtt/broker.go
+index 10cd70a..ea5d06f 100644
+--- a/internal/mqtt/broker.go
++++ b/internal/mqtt/broker.go
+@@ -6,6 +6,7 @@ import (
+ 	"log/slog"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	mqtt "github.com/mochi-mqtt/server/v2"
+ 	"github.com/mochi-mqtt/server/v2/listeners"
+@@ -20,10 +21,11 @@ type EmbeddedBroker struct {
+ 	server    *mqtt.Server
+ 	tcpAddr   string
+ 	wsAddr    string
+-	authSvc   *auth.AuthService
+-	rbac      *auth.RBACEngine
+-	p2pTokens auth.P2PSignalTokenVerifier
+-	stopOnce  sync.Once
++	authSvc    *auth.AuthService
++	rbac       *auth.RBACEngine
++	p2pTokens  auth.P2PSignalTokenVerifier
++	topicAuthz func(userID, nodeID string) bool
++	stopOnce   sync.Once
+ }
+ 
+ // NewEmbeddedBroker creates an embedded MQTT Broker
+@@ -46,7 +48,7 @@ func NewEmbeddedBroker(tcpAddr, wsAddr string, authSvc *auth.AuthService, rbac *
+ func (b *EmbeddedBroker) Start(ctx context.Context) error {
+ 	// Add Auth Hook
+ 	b.server.AddHook(&authHook{authSvc: b.authSvc, p2pTokens: b.p2pTokens}, nil)
+-	b.server.AddHook(&aclHook{rbac: b.rbac, p2pTokens: b.p2pTokens}, nil)
++	b.server.AddHook(&aclHook{rbac: b.rbac, p2pTokens: b.p2pTokens, nodeAuthz: b.topicAuthz}, nil)
+ 
+ 	// TCP listener
+ 	if b.tcpAddr != "" {
+@@ -163,11 +165,35 @@ func (b *EmbeddedBroker) SetP2PSignalTokenVerifier(v auth.P2PSignalTokenVerifier
+ 	b.p2pTokens = v
+ }
+ 
++// SetTopicAuthorizer 注入节点级 topic 归属仲裁（Start 前调用）：
++// userID 是否可访问归属 nodeID 的 topic（/mole/<nodeId>/...）。
++// RBAC 只到 ("mqtt", action) 粒度，不看 topic；不注入 = 不做归属隔离。
++func (b *EmbeddedBroker) SetTopicAuthorizer(fn func(userID, nodeID string) bool) {
++	b.topicAuthz = fn
++}
++
++// mqttAuthFailureThreshold/Window/BlockDur 未认证 CONNECT 的失败节流：
++// 已知用户名 + 错误密码的每次 CONNECT 都触发一次 bcrypt（cost≥10，~百 ms 级 CPU），
++// 无节流时公网攻击者可用极低成本打满服务端 CPU
++const (
++	mqttAuthFailureThreshold = 5
++	mqttAuthFailureWindow    = time.Minute
++	mqttAuthFailureBlock     = 5 * time.Minute
++)
++
++type authFailEntry struct {
++	count    int
++	firstAt  time.Time
++	blockedUntil time.Time
++}
++
+ // authHook mochi-mqtt authentication Hook
+ type authHook struct {
+ 	mqtt.HookBase
+ 	authSvc   *auth.AuthService
+ 	p2pTokens auth.P2PSignalTokenVerifier
++	failMu    sync.Mutex
++	failures  map[string]*authFailEntry // username → 失败计数（按用户名节流：攻击者固定用已知用户名；合法用户在受攻击期间 MQTT 暂不可用属可接受代价，Web 登录不受影响）
+ }
+ 
+ func (h *authHook) ID() string {
+@@ -200,8 +226,14 @@ func (h *authHook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Packet) boo
+ 		return false
+ 	}
+ 
++	if h.authThrottled(username) {
++		slog.Warn("MQTT auth throttled (too many failures)", "clientId", cl.ID, "username", username)
++		return false
++	}
++
+ 	userID, ok := h.authSvc.VerifyMQTTCredentials(username, password)
+ 	if ok {
++		h.recordAuthResult(username, true)
+ 		// 将 userID 存入 client.Properties.Username 供 ACL 使用
+ 		cl.Properties.Username = []byte(userID)
+ 		// 保留原始 username 到 Props.UserProperties 供管理接口展示
+@@ -210,16 +242,69 @@ func (h *authHook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Packet) boo
+ 		})
+ 		slog.Info("MQTT client authenticated", "clientId", cl.ID, "username", username, "userID", userID)
+ 	} else {
++		h.recordAuthResult(username, false)
+ 		slog.Warn("MQTT auth failed", "clientId", cl.ID, "username", username)
+ 	}
+ 	return ok
+ }
+ 
++// authThrottled 该用户名近期失败过多，处于封禁窗口
++func (h *authHook) authThrottled(username string) bool {
++	h.failMu.Lock()
++	defer h.failMu.Unlock()
++	e, ok := h.failures[username]
++	if !ok {
++		return false
++	}
++	return time.Now().Before(e.blockedUntil)
++}
++
++// recordAuthResult 记录认证成败，滑动窗口内失败达到阈值则进入封禁
++func (h *authHook) recordAuthResult(username string, success bool) {
++	h.failMu.Lock()
++	defer h.failMu.Unlock()
++	if h.failures == nil {
++		h.failures = make(map[string]*authFailEntry)
++	}
++	now := time.Now()
++	if success {
++		delete(h.failures, username)
++		return
++	}
++	e, ok := h.failures[username]
++	if !ok || now.Sub(e.firstAt) > mqttAuthFailureWindow {
++		h.failures[username] = &authFailEntry{count: 1, firstAt: now}
++		return
++	}
++	e.count++
++	if e.count >= mqttAuthFailureThreshold {
++		e.blockedUntil = now.Add(mqttAuthFailureBlock)
++		slog.Warn("MQTT auth failures exceeded threshold, blocking username", "username", username, "until", e.blockedUntil)
++	}
++}
++
+ // aclHook ACL Hook with RBAC integration
+ type aclHook struct {
+ 	mqtt.HookBase
+ 	rbac      *auth.RBACEngine
+ 	p2pTokens auth.P2PSignalTokenVerifier
++	nodeAuthz func(userID, nodeID string) bool
++}
++
++// nodeTopicID 从 topic 提取节点级作用域 ID：/mole/<nodeId>/... → nodeId
++func nodeTopicID(topic string) (string, bool) {
++	const prefix = "/mole/"
++	if !strings.HasPrefix(topic, prefix) {
++		return "", false
++	}
++	rest := topic[len(prefix):]
++	if idx := strings.Index(rest, "/"); idx >= 0 {
++		rest = rest[:idx]
++	}
++	if rest == "" {
++		return "", false
++	}
++	return rest, true
+ }
+ 
+ func (h *aclHook) ID() string {
+@@ -261,6 +346,26 @@ func (h *aclHook) OnACLCheck(cl *mqtt.Client, topic string, write bool) bool {
+ 		return true // fallback: allow if no RBAC engine
+ 	}
+ 
++	// 管理员（*/* 权限）不受 topic 级约束
++	if admin, err := h.rbac.CheckPermission(userID, "*", "*"); err == nil && admin {
++		return true
++	}
++
++	// 通配符拒绝：#/+ 全域订阅可跨租户窃听所有节点的串口流量与 p2p 信令
++	// （p2p 哨兵分支早有同样防御，普通用户分支此前完全未设防）
++	if strings.ContainsAny(topic, "+#") {
++		slog.Warn("MQTT ACL denied (wildcard)", "clientId", cl.ID, "userID", userID, "topic", topic)
++		return false
++	}
++
++	// 节点归属：/mole/<nodeId>/... 只允许节点归属者（或未注入仲裁器时维持旧行为）
++	if nodeID, ok := nodeTopicID(topic); ok && h.nodeAuthz != nil {
++		if !h.nodeAuthz(userID, nodeID) {
++			slog.Warn("MQTT ACL denied (node ownership)", "clientId", cl.ID, "userID", userID, "topic", topic)
++			return false
++		}
++	}
++
+ 	allowed, err := h.rbac.CheckPermission(userID, "mqtt", action)
+ 	if err != nil {
+ 		slog.Warn("MQTT ACL check error", "userID", userID, "error", err)
+diff --git a/internal/node/health.go b/internal/node/health.go
+index 908c07f..0af1c7b 100644
+--- a/internal/node/health.go
++++ b/internal/node/health.go
+@@ -5,6 +5,8 @@ import (
+ 	"log/slog"
+ 	"time"
+ 
++	"github.com/xtaci/smux"
++
+ 	"moleAgent_Serv/internal/core"
+ )
+ 
+@@ -38,6 +40,7 @@ func cleanupDeadNodes(ctx context.Context, mgr *ShardedNodeManager, onDisconnect
+ 		type deadNodeInfo struct {
+ 			id      string
+ 			tunnels []core.Tunnel
++			sess    *smux.Session
+ 		}
+ 		var deadNodes []deadNodeInfo
+ 
+@@ -47,12 +50,24 @@ func cleanupDeadNodes(ctx context.Context, mgr *ShardedNodeManager, onDisconnect
+ 			if node.Status == core.NodeStatusOnline &&
+ 				node.LastHeartbeat != nil &&
+ 				now.Sub(*node.LastHeartbeat) > heartbeatTimeout {
+-				deadNodes = append(deadNodes, deadNodeInfo{id: id, tunnels: append([]core.Tunnel(nil), node.Tunnels...)})
++				dn := deadNodeInfo{id: id, tunnels: append([]core.Tunnel(nil), node.Tunnels...)}
++				if sess, ok := shard.sessions[id]; ok {
++					dn.sess = sess
++				}
++				deadNodes = append(deadNodes, dn)
+ 			}
+ 		}
+ 		shard.mu.RUnlock()
+ 
+ 		for _, dn := range deadNodes {
++			// 清理前复查会话代际：快照与 Disconnect 之间节点可能已完成重连置换
++			//（probeOldSession → Remove → Add → AddSession），当前会话已是新会话。
++			// 不加复查会把刚注册成功的新节点连同新会话一起清掉，客户端自认在线
++			// 而路由全断。会话缺失（临时无表项）维持原语义继续清理
++			if cur, err := mgr.GetSession(ctx, dn.id); err == nil && cur != dn.sess {
++				slog.Debug("Skip dead node cleanup: session replaced", "nodeId", dn.id)
++				continue
++			}
+ 			if err := mgr.Disconnect(ctx, dn.id); err != nil {
+ 				slog.Warn("Failed to disconnect dead node", "nodeId", dn.id, "error", err)
+ 			} else {
+diff --git a/internal/node/shard.go b/internal/node/shard.go
+index 7915013..920b0df 100644
+--- a/internal/node/shard.go
++++ b/internal/node/shard.go
+@@ -79,13 +79,27 @@ func (m *ShardedNodeManager) Remove(_ context.Context, nodeID string) error {
+ 	return nil
+ }
+ 
+-// Get 获取节点
++// snapshotNode 返回节点快照副本：Tunnels/ClientStatuses 等切片字段由写方在
++// 分片锁内整体替换，锁释放后调用方持活指针裸读字段构成数据竞争
++//（API 序列化、RebuildIndex 遍历、断连清理拷贝均发生在锁外）
++func snapshotNode(n *core.Node) *core.Node {
++	cp := *n
++	cp.Tunnels = append([]core.Tunnel(nil), n.Tunnels...)
++	cp.ClientStatuses = append([]core.ClientTunnelStatus(nil), n.ClientStatuses...)
++	return &cp
++}
++
++// Get 获取节点（返回快照副本；写操作请走 Update）
+ func (m *ShardedNodeManager) Get(_ context.Context, nodeID string) (*core.Node, bool) {
+ 	shard := m.getShard(nodeID)
+ 	shard.mu.RLock()
+ 	node, ok := shard.clients[nodeID]
+ 	shard.mu.RUnlock()
+-	return node, ok
++	if !ok {
++		return nil, false
++	}
++	snap := snapshotNode(node)
++	return snap, true
+ }
+ 
+ // GetAll 返回所有节点快照（逐分片加锁读取）
+@@ -94,7 +108,7 @@ func (m *ShardedNodeManager) GetAll(_ context.Context) []*core.Node {
+ 	for _, shard := range m.shards {
+ 		shard.mu.RLock()
+ 		for _, n := range shard.clients {
+-			result = append(result, n)
++			result = append(result, snapshotNode(n))
+ 		}
+ 		shard.mu.RUnlock()
+ 	}
+diff --git a/internal/ratelimit/api_limiter.go b/internal/ratelimit/api_limiter.go
+index 18245ad..dcbb012 100644
+--- a/internal/ratelimit/api_limiter.go
++++ b/internal/ratelimit/api_limiter.go
+@@ -124,6 +124,13 @@ func (l *APILimiter) extractIdentity(r *http.Request) (userID, ip string) {
+ 				return uid, l.remoteIP(r)
+ 			}
+ 		}
++		// 认证中间件同样接受 ?token=（WebSocket 场景），限流判据必须一致，
++		// 否则同一用户可借 query 携带方式分流绕过 per-user 配额
++		if t := r.URL.Query().Get("token"); t != "" {
++			if uid, ok := l.jwt.VerifyToken(t); ok {
++				return uid, l.remoteIP(r)
++			}
++		}
+ 	}
+ 	return "", l.remoteIP(r)
+ }
+diff --git a/internal/ratelimit/conn_limiter.go b/internal/ratelimit/conn_limiter.go
+index 6df0042..2fdcc37 100644
+--- a/internal/ratelimit/conn_limiter.go
++++ b/internal/ratelimit/conn_limiter.go
+@@ -194,7 +194,9 @@ func (g *gatewayLimiterImpl) RemoveNode(nodeID string) {
+ 	}
+ 	for sKey := range g.tunnelGens {
+ 		if strings.HasPrefix(sKey, nodeID+"/") {
+-			delete(g.tunnelGens, sKey)
++			// 与 RemoveTunnel 语义一致必须自增而非删除：归零会让断开前以 gen=0
++			// 获取的迟到 Release 与重连后新纪元的 gen=0 碰撞，错误扣减新计数
++			g.tunnelGens[sKey]++
+ 		}
+ 	}
+ 	g.connMu.Unlock()
+diff --git a/internal/service/node_access_auth.go b/internal/service/node_access_auth.go
+index a7cf184..79ac07e 100644
+--- a/internal/service/node_access_auth.go
++++ b/internal/service/node_access_auth.go
+@@ -38,10 +38,9 @@ func (s *accessTokenAuthService) AuthenticateNodeToken(ctx context.Context, rawT
+ 				slog.Warn("Access token disabled", "tokenId", token.ID, "userId", token.UserID)
+ 				return nil, fmt.Errorf("access token disabled")
+ 			}
+-			// 更新 last_used_at
+-			now := time.Now().UTC()
+-			token.LastUsedAt = &now
+-			if updateErr := s.tokenRepo.Update(token); updateErr != nil {
++			// 更新 last_used_at：必须走 TouchLastUsed（重读最新记录只改该字段）。
++			// 用旧快照整记录回写会与并发禁用/轮换交错，把已吊销 token 无声复活
++			if updateErr := s.tokenRepo.TouchLastUsed(token.ID, time.Now().UTC()); updateErr != nil {
+ 				slog.Warn("Failed to update token last_used_at", "tokenId", token.ID, "error", updateErr)
+ 			}
+ 			slog.Info("Node authenticated via access token", "tokenId", token.ID, "userId", token.UserID)
+diff --git a/internal/service/node_access_auth_test.go b/internal/service/node_access_auth_test.go
+index 972d779..29f63b7 100644
+--- a/internal/service/node_access_auth_test.go
++++ b/internal/service/node_access_auth_test.go
+@@ -79,6 +79,16 @@ func (m *mockAccessTokenRepo) Delete(id string) error {
+ 	return nil
+ }
+ 
++func (m *mockAccessTokenRepo) TouchLastUsed(id string, ts time.Time) error {
++	t, ok := m.tokens[id]
++	if !ok {
++		return core.ErrNotFound
++	}
++	t.LastUsedAt = &ts
++	m.updates = append(m.updates, t)
++	return nil
++}
++
+ // mockRepoWithUpdateError wraps mockAccessTokenRepo but returns error on Update.
+ type mockRepoWithUpdateError struct {
+ 	*mockAccessTokenRepo
+diff --git a/internal/service/tunnel_service.go b/internal/service/tunnel_service.go
+index 5836939..2900785 100644
+--- a/internal/service/tunnel_service.go
++++ b/internal/service/tunnel_service.go
+@@ -230,12 +230,66 @@ func (s *TunnelConfigService) applyTunnelChangeLocked(ctx context.Context, nodeI
+ 	if err := s.validateP2PRoomPairing(nodeID, next); err != nil {
+ 		return nil, nil, err
+ 	}
++	if err := s.validateCrossNodeTunnelNames(ctx, nodeID, next); err != nil {
++		return nil, nil, err
++	}
+ 	if err := s.persistUpdatedNode(ctx, nodeID, next); err != nil {
+ 		return nil, nil, err
+ 	}
+ 	return base, next, nil
+ }
+ 
++// validateCrossNodeTunnelNames 拒绝跨节点的同名启用 TCP/UDP 隧道。
++// 监听器注册表与路由索引以隧道名为全局键：不同节点的同名 TCP/UDP 隧道
++// 会互相杀掉对方监听器、并把外部流量路由到错误节点（跨租户串台）。
++// 在写路径统一入口拒绝，把「静默互杀」变成显式配置错误。
++func (s *TunnelConfigService) validateCrossNodeTunnelNames(ctx context.Context, nodeID string, next []core.Tunnel) error {
++	isRoutable := func(t core.Tunnel) bool {
++		return t.IsEnabled() && (t.Type == core.TunnelTypeTCP || t.Type == core.TunnelTypeUDP)
++	}
++	names := map[string]bool{}
++	for _, t := range next {
++		if isRoutable(t) {
++			names[t.Name] = true
++		}
++	}
++	if len(names) == 0 {
++		return nil
++	}
++	conflict := func(other string, tunnels []core.Tunnel) error {
++		for _, t := range tunnels {
++			if names[t.Name] && isRoutable(t) {
++				return fmt.Errorf("%w: TCP/UDP tunnel name %q already exists on node %s (gateway routing is keyed by tunnel name; cross-node duplicate names are not supported)",
++					core.ErrTunnelInvalid, t.Name, other)
++			}
++		}
++		return nil
++	}
++	if s.nodeRepo != nil {
++		all, err := s.nodeRepo.GetAll()
++		if err != nil {
++			return fmt.Errorf("scan persisted nodes for tunnel name conflicts: %w", err)
++		}
++		for _, n := range all {
++			if n == nil || n.ID == nodeID {
++				continue
++			}
++			if err := conflict(n.ID, n.Tunnels); err != nil {
++				return err
++			}
++		}
++	}
++	for _, n := range s.nodeMgr.GetAll(ctx) {
++		if n == nil || n.ID == nodeID {
++			continue
++		}
++		if err := conflict(n.ID, n.Tunnels); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
+ // preIssueP2PToken 预签发信令凭据：仅 p2p 且启用且已注入凭据服务时执行；
+ // 失败不阻断配置变更（客户端请求路径会再次签发）（审查 #8；复审合并两处重复块）
+ func (s *TunnelConfigService) preIssueP2PToken(nodeID string, t core.Tunnel) {
+@@ -467,7 +521,9 @@ func (s *TunnelConfigService) SyncFromClient(ctx context.Context, nodeID string,
+ 	if err := validateTunnels(tunnels); err != nil {
+ 		return err
+ 	}
+-	oldTunnels, next, err := s.applyTunnelChange(ctx, nodeID, func([]core.Tunnel) []core.Tunnel { return tunnels })
++	oldTunnels, next, err := s.applyTunnelChange(ctx, nodeID, func(base []core.Tunnel) []core.Tunnel {
++		return s.prepareClientSnapshot(base, tunnels)
++	})
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -480,6 +536,84 @@ func (s *TunnelConfigService) SyncFromClient(ctx context.Context, nodeID string,
+ 	return nil
+ }
+ 
++// prepareClientSnapshot 把客户端上报的隧道列表整形为可落库形态：
++//  1. rate_limit 是服务端管理的真相字段，客户端快照缺失时按同名隧道从持久层继承
++//     （旧版客户端根本不回传该字段，不合并则每次同步都会清空服务端限速配置；
++//     显式清除走 REST 入口）
++//  2. webssh 凭证落库必须保持密文：客户端持有的是服务端下发前解密的明文，
++//     全量回传若原样落库，静态加密会被无声击穿（明文密码/私钥进 SQLite）
++func (s *TunnelConfigService) prepareClientSnapshot(base, incoming []core.Tunnel) []core.Tunnel {
++	baseRL := make(map[string]*core.TunnelRateLimit, len(base))
++	for i := range base {
++		if base[i].RateLimit != nil {
++			baseRL[base[i].Name] = base[i].RateLimit
++		}
++	}
++	next := make([]core.Tunnel, len(incoming))
++	for i, t := range incoming {
++		if t.RateLimit == nil {
++			t.RateLimit = baseRL[t.Name]
++		}
++		if t.Type == core.TunnelTypeWebSSH && len(t.Para) > 0 && s.encryptor != nil {
++			t.Para = encryptWebSSHParaForStorage(t.Para, s.encryptor)
++		}
++		next[i] = t
++	}
++	return next
++}
++
++// encryptWebSSHParaForStorage 落库前对 webssh Para 的敏感字段做加密
++// （与 REST 入口 encryptWebSSHPara 语义一致，已加密字段原样保留）
++func encryptWebSSHParaForStorage(para json.RawMessage, enc *crypto.SecretEncryptor) json.RawMessage {
++	var m map[string]any
++	if err := json.Unmarshal(para, &m); err != nil {
++		return para // 非 JSON 原样保留，交给校验/下发路径报错
++	}
++	if v, ok := m["password"].(string); ok && v != "" && !crypto.IsEncrypted(v) {
++		m["password"] = enc.Encrypt(v)
++	}
++	if v, ok := m["priv_key"].(string); ok && v != "" && !crypto.IsEncrypted(v) {
++		m["priv_key"] = enc.Encrypt(v)
++	}
++	out, err := json.Marshal(m)
++	if err != nil {
++		return para
++	}
++	return out
++}
++
++// ActivateClientTunnels 仅把客户端上报配置激活到运行态（内存 tunnels +
++// 网关监听器/路由索引），不落库。用于注册时 LoadPersisted 失败的兜底：
++// 监听器立即可用，持久层保持不动，下次重连重试持久化加载。
++func (s *TunnelConfigService) ActivateClientTunnels(ctx context.Context, nodeID string, tunnels []core.Tunnel) error {
++	return s.applyRuntimeTunnels(ctx, nodeID, tunnels)
++}
++
++// IssueP2PTokenForTunnel 在持久层基线上校验 p2p 隧道存在后原子签发信令凭据。
++// 校验与签发同一临界区（pairingMu）：旧实现「检查在锁外、签发在锁内」，
++// 与 RemoveTunnel 的删除-吊销交错时可为已删除隧道产出孤儿凭据（R5 残余窗口）。
++func (s *TunnelConfigService) IssueP2PTokenForTunnel(nodeID, tunnelName string) (string, string, int64, error) {
++	s.pairingMu.Lock()
++	defer s.pairingMu.Unlock()
++
++	tunnels, err := s.persistedTunnels(context.Background(), nodeID)
++	if err != nil {
++		return "", "", 0, err
++	}
++	found := false
++	for _, t := range tunnels {
++		// 禁用隧道不签发：「禁用即切断信令」
++		if t.Name == tunnelName && t.Type == core.TunnelTypeP2P && t.IsEnabled() {
++			found = true
++			break
++		}
++	}
++	if !found {
++		return "", "", 0, core.ErrTunnelNotFound
++	}
++	return s.p2pTokens.IssueP2PSignalToken(nodeID, tunnelName)
++}
++
+ // LoadPersisted 节点注册后加载持久化隧道。
+ // 仅当客户端成功接受下发配置后，才切换服务端运行态到持久化配置。
+ func (s *TunnelConfigService) LoadPersisted(ctx context.Context, nodeID string) ([]core.Tunnel, error) {
+@@ -487,7 +621,15 @@ func (s *TunnelConfigService) LoadPersisted(ctx context.Context, nodeID string)
+ 		return nil, nil
+ 	}
+ 	persisted, err := s.nodeRepo.GetByID(nodeID)
+-	if err != nil || persisted == nil {
++	if err != nil {
++		if errors.Is(err, core.ErrNodeNotFound) {
++			return nil, nil // 从未落库：合法「空」，注册流程走 SyncFromClient
++		}
++		// 真 DB 错误必须上抛：吞掉会让注册路径以客户端列表整表覆盖持久层，
++		// 离线期间管理端新增的隧道被永久清除（R3 同类）
++		return nil, fmt.Errorf("load persisted node %s: %w", nodeID, err)
++	}
++	if persisted == nil {
+ 		return nil, nil
+ 	}
+ 	// Restore node-level rate limit from persisted config
+@@ -613,7 +755,7 @@ func (s *TunnelConfigService) persistUpdatedNode(ctx context.Context, nodeID str
+ 		return core.ErrNodeNotFound
+ 	}
+ 
+-	persisted := *node
++	persisted := persistableNode(node)
+ 	persisted.Tunnels = append([]core.Tunnel(nil), tunnels...)
+ 
+ 	existing, err := s.nodeRepo.GetByID(nodeID)
+@@ -737,6 +879,13 @@ func (s *TunnelConfigService) rollbackOldNode(ctx context.Context, fromNodeID st
+ 		if rbErr := s.applyRuntimeTunnels(ctx, fromNodeID, original); rbErr != nil {
+ 			slog.Error("MoveTunnel: rollback runtime failed", "nodeId", fromNodeID, "error", rbErr)
+ 		}
++		// 回滚必须回滚到客户端：源客户端已接受「移除」的 push，本地已删掉该隧道；
++		// 不回推则服务端路由仍指向它而客户端无隧道可转发，直到重连才自愈
++		if n, ok := s.nodeMgr.Get(ctx, fromNodeID); ok && n.Status == core.NodeStatusOnline && s.pusher != nil {
++			if pErr := s.pushToClient(ctx, fromNodeID, original); pErr != nil {
++				slog.Warn("MoveTunnel: rollback push to old node failed", "nodeId", fromNodeID, "error", pErr)
++			}
++		}
+ 		return
+ 	}
+ 	// 离线节点：直接回写持久层（复审 R9：此前 !oldOk 直接 return 会让
+@@ -755,15 +904,31 @@ func (s *TunnelConfigService) rollbackOldNode(ctx context.Context, fromNodeID st
+ 	}
+ }
+ 
++// persistableNode 返回面向持久化的节点副本：仅运行态的字段清零，
++// 避免 sysinfo/客户端状态列表随每次落库写进 blob 持续膨胀、重启后
++// 离线节点带着陈旧运行态"复活"
++func persistableNode(n *core.Node) core.Node {
++	cp := *n
++	cp.SysInfo = nil
++	cp.ClientStatuses = nil
++	cp.RTT = 0
++	return cp
++}
++
+ // UpdateNodeRateLimit 更新节点级限速配置
+ func (s *TunnelConfigService) UpdateNodeRateLimit(ctx context.Context, nodeID string, rl *core.NodeRateLimit) error {
+ 	if err := validateNodeRateLimit(rl); err != nil {
+ 		return err
+ 	}
+-	_, ok := s.nodeMgr.Get(ctx, nodeID)
+-	if !ok {
++	if _, ok := s.nodeMgr.Get(ctx, nodeID); !ok {
+ 		return core.ErrNodeNotFound
+ 	}
++	// 持久化必须与隧道变更串行（pairingMu）且以持久层记录为基线：
++	// 直接把内存节点整体写回 repo，会把隧道列表回滚成陈旧内存快照
++	//（推送失败历史造成内存缺隧道），静默删除已落库隧道
++	s.pairingMu.Lock()
++	defer s.pairingMu.Unlock()
++
+ 	if err := s.nodeMgr.Update(ctx, nodeID, func(n *core.Node) {
+ 		n.RateLimit = rl
+ 	}); err != nil {
+@@ -775,8 +940,23 @@ func (s *TunnelConfigService) UpdateNodeRateLimit(ctx context.Context, nodeID st
+ 		s.limiter.UpdateNodeConfig(nodeID, ratelimit.NodeRateConfig{})
+ 	}
+ 	if s.nodeRepo != nil {
+-		if n, ok := s.nodeMgr.Get(ctx, nodeID); ok {
+-			if err := s.nodeRepo.Update(n); err != nil {
++		persisted, err := s.nodeRepo.GetByID(nodeID)
++		switch {
++		case errors.Is(err, core.ErrNodeNotFound):
++			// 尚无持久记录（如在线节点从未落库）：以运行态骨架创建，隧道列表为空
++			if n, ok := s.nodeMgr.Get(ctx, nodeID); ok {
++				cp := persistableNode(n)
++				cp.Tunnels = nil
++				cp.RateLimit = rl
++				if err := s.nodeRepo.Create(&cp); err != nil {
++					slog.Warn("Failed to persist node rate limit (create)", "nodeId", nodeID, "error", err)
++				}
++			}
++		case err != nil:
++			slog.Warn("Failed to read persisted node for rate limit update", "nodeId", nodeID, "error", err)
++		case persisted != nil:
++			persisted.RateLimit = rl
++			if err := s.nodeRepo.Update(persisted); err != nil {
+ 				slog.Warn("Failed to persist node rate limit", "nodeId", nodeID, "error", err)
+ 			}
+ 		}
+@@ -819,19 +999,37 @@ func (s *TunnelConfigService) BatchUpdateRateLimit(ctx context.Context, items []
+ 	}
+ 	results := make([]core.TunnelChangeResult, len(items))
+ 	for nodeID, indices := range nodeItems {
+-		node, _ := s.nodeMgr.Get(ctx, nodeID)
++		// 构建基线必须取持久层：以内存快照整表回写会把持久层里
++		// 内存缺失的隧道（推送失败历史）静默抹掉
++		base, err := s.persistedTunnels(ctx, nodeID)
++		if err != nil {
++			return nil, fmt.Errorf("node %s: %w", nodeID, err)
++		}
+ 		// Build rate limit overrides map for this node
+ 		overrides := make(map[string]*core.TunnelRateLimit, len(indices))
+ 		for _, idx := range indices {
+ 			overrides[items[idx].TunnelName] = items[idx].RateLimit
+ 		}
+-		updated := make([]core.Tunnel, 0, len(node.Tunnels))
+-		for _, t := range node.Tunnels {
++		updated := make([]core.Tunnel, 0, len(base))
++		seen := make(map[string]bool, len(base))
++		for _, t := range base {
+ 			if rl, ok := overrides[t.Name]; ok {
+ 				t.RateLimit = rl
+ 			}
++			seen[t.Name] = true
+ 			updated = append(updated, t)
+ 		}
++		// 持久层缺失但内存有、且本次要改限速的隧道：补入（避免改不到）
++		if node, ok := s.nodeMgr.Get(ctx, nodeID); ok {
++			for _, t := range node.Tunnels {
++				if !seen[t.Name] {
++					if rl, ok := overrides[t.Name]; ok {
++						t.RateLimit = rl
++					}
++					updated = append(updated, t)
++				}
++			}
++		}
+ 		if _, err := s.ReplaceTunnels(ctx, nodeID, updated); err != nil {
+ 			return nil, fmt.Errorf("node %s: %w", nodeID, err)
+ 		}
+diff --git a/internal/storage/access_token_repo.go b/internal/storage/access_token_repo.go
+index da975a1..982fb1c 100644
+--- a/internal/storage/access_token_repo.go
++++ b/internal/storage/access_token_repo.go
+@@ -1,11 +1,13 @@
+ package storage
+ 
+ import (
++	"errors"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+ 	"encoding/json"
+ 	"fmt"
+ 	"log/slog"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/nalgeon/redka"
+@@ -14,7 +16,22 @@ import (
+ )
+ 
+ type accessTokenRepo struct {
+-	db *redka.DB
++	db  *redka.DB
++	mu  sync.Mutex // 串行化整记录读改写：并发 Update/TouchLastUsed 交错会复活已禁用/已轮换的 token
++}
++
++func (r *accessTokenRepo) TouchLastUsed(id string, ts time.Time) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++
++	// 重读最新记录后只改 last_used_at：绝不能用调用方旧快照整记录回写，
++	// 否则与并发禁用/轮换交错时会把 Status/TokenHash 回滚到旧值（吊销旁路）
++	fresh, err := r.GetByID(id)
++	if err != nil {
++		return err
++	}
++	fresh.LastUsedAt = &ts
++	return r.updateLocked(fresh)
+ }
+ 
+ func (r *accessTokenRepo) saveTokenRecord(token *core.AccessToken) error {
+@@ -34,6 +51,8 @@ func NewAccessTokenRepo(db *redka.DB) core.AccessTokenRepo {
+ }
+ 
+ func (r *accessTokenRepo) Create(token *core.AccessToken) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
+ 	if err := r.saveTokenRecord(token); err != nil {
+ 		return err
+ 	}
+@@ -53,7 +72,10 @@ func (r *accessTokenRepo) Create(token *core.AccessToken) error {
+ func (r *accessTokenRepo) GetByID(id string) (*core.AccessToken, error) {
+ 	val, err := r.db.Hash().Get("access_tokens", id)
+ 	if err != nil {
+-		return nil, core.ErrNotFound
++		if errors.Is(err, redka.ErrNotFound) {
++			return nil, core.ErrNotFound
++		}
++		return nil, fmt.Errorf("read access token %s: %w", id, err)
+ 	}
+ 	if val.String() == "" {
+ 		return nil, core.ErrNotFound
+@@ -68,7 +90,10 @@ func (r *accessTokenRepo) GetByID(id string) (*core.AccessToken, error) {
+ func (r *accessTokenRepo) GetByHash(hash string) (*core.AccessToken, error) {
+ 	tokenIDVal, err := r.db.Hash().Get("access_token_hash_index", hash)
+ 	if err != nil {
+-		return nil, core.ErrNotFound
++		if errors.Is(err, redka.ErrNotFound) {
++			return nil, core.ErrNotFound
++		}
++		return nil, fmt.Errorf("read access token hash index: %w", err)
+ 	}
+ 	tokenID := tokenIDVal.String()
+ 	if tokenID == "" {
+@@ -96,6 +121,13 @@ func (r *accessTokenRepo) ListByUser(userID string) ([]*core.AccessToken, error)
+ }
+ 
+ func (r *accessTokenRepo) Update(token *core.AccessToken) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return r.updateLocked(token)
++}
++
++// updateLocked 要求已持 r.mu：Update 与 TouchLastUsed 的整记录读改写必须互斥
++func (r *accessTokenRepo) updateLocked(token *core.AccessToken) error {
+ 	oldToken, err := r.GetByID(token.ID)
+ 	if err != nil {
+ 		return err
+@@ -139,6 +171,8 @@ func (r *accessTokenRepo) Update(token *core.AccessToken) error {
+ }
+ 
+ func (r *accessTokenRepo) Delete(id string) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
+ 	// 先获取 token 以便清理 hash 索引
+ 	token, err := r.GetByID(id)
+ 	if err == nil && token.TokenHash != "" {
+diff --git a/internal/storage/db.go b/internal/storage/db.go
+index 898a0e5..79a0e4a 100644
+--- a/internal/storage/db.go
++++ b/internal/storage/db.go
+@@ -156,6 +156,24 @@ func seedData() error {
+ 		db.Hash().Set("usernames", adminUser, adminUser)
+ 	}
+ 
++	// 修复首启部分写入：种子三步（记录/密码/角色）非原子，中途崩溃后
++	// Exists 只看 users 记录会跳过全部种子 → admin 有记录无密码，永久锁死
++	if exists {
++		adminUser, adminPass := config.AdminUser()
++		if _, err := db.Hash().Get("passwords", adminUser); err != nil {
++			if err := setPasswordHash(adminUser, adminPass); err != nil {
++				return err
++			}
++			slog.Warn("Repaired admin password hash after partial seed", "username", adminUser)
++		}
++		if _, err := db.Hash().Get("user_roles", adminUser); err != nil {
++			if _, err := db.Hash().Set("user_roles", adminUser, `["admin"]`); err != nil {
++				return err
++			}
++			slog.Warn("Repaired admin role after partial seed", "username", adminUser)
++		}
++	}
++
+ 	// 迁移：为已有用户建立 username → userID 索引（幂等，仅补缺失的）
+ 	items, err := db.Hash().Items("users")
+ 	if err != nil {
+diff --git a/internal/storage/dingtalk_binding_repo.go b/internal/storage/dingtalk_binding_repo.go
+index 2313ccd..0f32bd7 100644
+--- a/internal/storage/dingtalk_binding_repo.go
++++ b/internal/storage/dingtalk_binding_repo.go
+@@ -1,6 +1,7 @@
+ package storage
+ 
+ import (
++	"errors"
+ 	"encoding/json"
+ 	"fmt"
+ 
+@@ -35,7 +36,10 @@ func (r *dingtalkBindingRepo) Create(binding *core.DingTalkBinding) error {
+ func (r *dingtalkBindingRepo) GetByUnionID(unionID string) (*core.DingTalkBinding, error) {
+ 	val, err := r.db.Hash().Get("dingtalk_bindings", unionID)
+ 	if err != nil {
+-		return nil, core.ErrNotFound
++		if errors.Is(err, redka.ErrNotFound) {
++			return nil, core.ErrNotFound
++		}
++		return nil, fmt.Errorf("read dingtalk binding %s: %w", unionID, err)
+ 	}
+ 	if val.String() == "" {
+ 		return nil, core.ErrNotFound
+diff --git a/internal/storage/feishu_binding_repo.go b/internal/storage/feishu_binding_repo.go
+index 246f4f2..d865a80 100644
+--- a/internal/storage/feishu_binding_repo.go
++++ b/internal/storage/feishu_binding_repo.go
+@@ -1,6 +1,7 @@
+ package storage
+ 
+ import (
++	"errors"
+ 	"encoding/json"
+ 	"fmt"
+ 
+@@ -35,7 +36,10 @@ func (r *feishuBindingRepo) Create(binding *core.FeishuBinding) error {
+ func (r *feishuBindingRepo) GetByOpenID(openID string) (*core.FeishuBinding, error) {
+ 	val, err := r.db.Hash().Get("feishu_bindings", openID)
+ 	if err != nil {
+-		return nil, core.ErrNotFound
++		if errors.Is(err, redka.ErrNotFound) {
++			return nil, core.ErrNotFound
++		}
++		return nil, fmt.Errorf("read feishu binding %s: %w", openID, err)
+ 	}
+ 	if val.String() == "" {
+ 		return nil, core.ErrNotFound
+diff --git a/internal/storage/p2p_signal_token_repo.go b/internal/storage/p2p_signal_token_repo.go
+index 22e21c0..207fbb2 100644
+--- a/internal/storage/p2p_signal_token_repo.go
++++ b/internal/storage/p2p_signal_token_repo.go
+@@ -34,7 +34,12 @@ func p2pTokenOwnerKey(nodeID, tunnelName string) string {
+ }
+ 
+ func (r *p2pSignalTokenRepo) Upsert(tok *core.P2PSignalToken) error {
+-	old, _ := r.GetByID(tok.TokenID) // nil = 新建
++	// 真 DB 错误必须区分于「不存在」：误判为新建会让 rollbackRecord 在后续
++	// 索引写失败时把现存记录整体删光
++	old, err := r.GetByID(tok.TokenID)
++	if err != nil && !errors.Is(err, core.ErrNotFound) {
++		return fmt.Errorf("read p2p signal token %s: %w", tok.TokenID, err)
++	}
+ 
+ 	data, err := json.Marshal(tok)
+ 	if err != nil {
+diff --git a/internal/storage/role_repo.go b/internal/storage/role_repo.go
+index f6dabb5..acce136 100644
+--- a/internal/storage/role_repo.go
++++ b/internal/storage/role_repo.go
+@@ -1,6 +1,8 @@
+ package storage
+ 
+ import (
++	"fmt"
++	"errors"
+ 	"encoding/json"
+ 
+ 	"github.com/nalgeon/redka"
+@@ -29,7 +31,10 @@ func (r *roleRepo) Create(role *core.Role) error {
+ func (r *roleRepo) GetByID(id string) (*core.Role, error) {
+ 	val, err := r.db.Hash().Get("roles", id)
+ 	if err != nil {
+-		return nil, core.ErrRoleNotFound
++		if errors.Is(err, redka.ErrNotFound) {
++			return nil, core.ErrRoleNotFound
++		}
++		return nil, fmt.Errorf("read role %s: %w", id, err)
+ 	}
+ 	var role core.Role
+ 	if err := json.Unmarshal([]byte(val.String()), &role); err != nil {
+diff --git a/internal/storage/user_repo.go b/internal/storage/user_repo.go
+index 84e8ba3..bfe2116 100644
+--- a/internal/storage/user_repo.go
++++ b/internal/storage/user_repo.go
+@@ -2,6 +2,8 @@ package storage
+ 
+ import (
+ 	"encoding/json"
++	"errors"
++	"fmt"
+ 	"time"
+ 
+ 	"github.com/nalgeon/redka"
+@@ -19,6 +21,14 @@ func NewUserRepo(db *redka.DB) core.UserRepo {
+ }
+ 
+ func (r *userRepo) Create(user *core.User, passwordHash string) error {
++	// 存在性检查必须落在 repo 层：redka hash 无唯一约束，无条件 upsert 会把
++	// 已存在账号（含密码哈希）静默整体覆盖；handler 预检可被并发创建穿透
++	if _, err := r.GetByID(user.ID); err == nil {
++		return core.ErrUserExists
++	} else if !errors.Is(err, core.ErrUserNotFound) {
++		return err
++	}
++
+ 	user.CreatedAt = time.Now().UTC()
+ 	user.UpdatedAt = time.Now().UTC()
+ 	if user.Status == "" {
+@@ -47,7 +57,12 @@ func (r *userRepo) Create(user *core.User, passwordHash string) error {
+ func (r *userRepo) GetByID(id string) (*core.User, error) {
+ 	val, err := r.db.Hash().Get("users", id)
+ 	if err != nil {
+-		return nil, core.ErrUserNotFound
++		// 区分「不存在」与真 DB 错误：把超时/IO 故障折叠成 NotFound 会穿透
++		// 上层的存在性预检（node_repo/p2p_token_repo 已修的同类问题）
++		if errors.Is(err, redka.ErrNotFound) {
++			return nil, core.ErrUserNotFound
++		}
++		return nil, fmt.Errorf("read user %s: %w", id, err)
+ 	}
+ 	var user core.User
+ 	if err := json.Unmarshal([]byte(val.String()), &user); err != nil {
+@@ -59,7 +74,13 @@ func (r *userRepo) GetByID(id string) (*core.User, error) {
+ func (r *userRepo) GetByUsername(username string) (*core.User, error) {
+ 	// 通过 username → userID 索引查找
+ 	userID, err := r.db.Hash().Get("usernames", username)
+-	if err != nil || userID.String() == "" {
++	if err != nil {
++		if errors.Is(err, redka.ErrNotFound) {
++			return nil, core.ErrUserNotFound
++		}
++		return nil, fmt.Errorf("read username index %s: %w", username, err)
++	}
++	if userID.String() == "" {
+ 		return nil, core.ErrUserNotFound
+ 	}
+ 	return r.GetByID(userID.String())
+@@ -131,7 +152,10 @@ func (r *userRepo) SetPasswordHash(id, hash string) error {
+ func (r *userRepo) GetPasswordHash(id string) (string, error) {
+ 	val, err := r.db.Hash().Get("passwords", id)
+ 	if err != nil {
+-		return "", core.ErrUserNotFound
++		if errors.Is(err, redka.ErrNotFound) {
++			return "", core.ErrUserNotFound
++		}
++		return "", fmt.Errorf("read password hash %s: %w", id, err)
+ 	}
+ 	return val.String(), nil
+ }
+diff --git a/internal/tunnel/control.go b/internal/tunnel/control.go
+index 53c9768..ed0e4ac 100644
+--- a/internal/tunnel/control.go
++++ b/internal/tunnel/control.go
+@@ -287,6 +287,8 @@ func (cs *ControlServer) acceptLoop(ctx context.Context, ln net.Listener, connCh
+ 				return
+ 			default:
+ 				slog.Error("Accept connection failed", "transport", transportName, "error", err)
++				// EMFILE 等瞬时/持续性错误立即重试会紧转烧 CPU，退避一下
++				time.Sleep(100 * time.Millisecond)
+ 				continue
+ 			}
+ 		}
+@@ -337,11 +339,18 @@ func (cs *ControlServer) handleConnection(ctx context.Context, conn net.Conn, tr
+ 	}
+ 	slog.Debug("Challenge sent", "remote", remoteAddr, "transport", transportName)
+ 
+-	reader := bufio.NewReader(conn)
++	// 预认证读取必须有长度上限：ReadString 遇 ErrBufferFull 会无限扩容，
++	// 无 \n 的字节洪泛可在超时窗口内（10s）灌入 ~GB 级内存造成 OOM
++	limitedConn := &io.LimitedReader{R: conn, N: maxAuthLineBytes}
++	reader := bufio.NewReader(limitedConn)
+ 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+ 	authLine, err := reader.ReadString('\n')
+ 	if err != nil {
+-		slog.Warn("Node auth read failed", "remote", remoteAddr, "transport", transportName, "error", err)
++		if limitedConn.N <= 0 {
++			slog.Warn("Node auth line too large", "remote", remoteAddr, "transport", transportName, "limit", maxAuthLineBytes)
++		} else {
++			slog.Warn("Node auth read failed", "remote", remoteAddr, "transport", transportName, "error", err)
++		}
+ 		conn.Close()
+ 		return
+ 	}
+@@ -428,11 +437,16 @@ func (cs *ControlServer) setupSmuxAndAccept(ctx context.Context, conn net.Conn,
+ 				// Guard: if another connection displaced us (same nodeID,
+ 				// different session), skip cleanup to avoid removing the
+ 				// newly registered node.
++				// 判定必须是「当前会话仍是我」才清理，其余一律让位：
++				//  - 节点已不在管理器：置换流程已 Remove，重复清理会误停新节点监听器
++				//  - GetSession 失败（Add→AddSession 窗口）：新连接正在注册途中
++				//  - 会话指针不同：新连接已接管
++				// 旧实现把「无会话」当未置换，TOCTOU 下会整体删除刚注册的新节点
+ 				displaced := false
+-				if _, ok := cs.nodeMgr.Get(ctx, node.ID); ok {
+-					if currentSess, err := cs.nodeMgr.GetSession(ctx, node.ID); err == nil && currentSess != session {
+-						displaced = true
+-					}
++				if _, ok := cs.nodeMgr.Get(ctx, node.ID); !ok {
++					displaced = true
++				} else if currentSess, err := cs.nodeMgr.GetSession(ctx, node.ID); err != nil || currentSess != session {
++					displaced = true
+ 				}
+ 
+ 				if displaced {
+@@ -476,6 +490,9 @@ func (cs *ControlServer) setupSmuxAndAccept(ctx context.Context, conn net.Conn,
+ // maxControlMsgSize 单条控制消息的大小上限，防止异常客户端耗尽服务端内存
+ const maxControlMsgSize = 1 << 20 // 1MB
+ 
++// maxAuthLineBytes 预认证 auth 行的长度上限（token JSON 远小于此值）
++const maxAuthLineBytes = 64 << 10
++
+ // readControlMsg 从流中读取一条完整的 JSON 控制消息。
+ // 每条流仅承载一条消息；新版写侧以 '\n' 结尾（writeJSONLine），
+ // 同时兼容旧客户端无换行的裸 JSON：每读到一批数据就尝试解析，
+@@ -598,6 +615,33 @@ func (cs *ControlServer) handleP2PSignalToken(ctx context.Context, cmd ControlCm
+ 		fail("name is required")
+ 		return
+ 	}
++	// 原子快路径：隧道存在性校验与签发同一临界区（pairingMu），
++	// 消除「检查在锁外、签发在锁内」与 RemoveTunnel 删除-吊销交错的竞态
++	// （R5 残余窗口：可为已删除隧道产出永不吊销的孤儿凭据）
++	if cs.nodeRepo != nil && cs.tunnelSvc != nil {
++		if issuer, ok := cs.tunnelSvc.(interface {
++			IssueP2PTokenForTunnel(nodeID, tunnelName string) (string, string, int64, error)
++		}); ok {
++			username, password, expiresAt, err := issuer.IssueP2PTokenForTunnel(node.ID, cmd.Name)
++			if err != nil {
++				if errors.Is(err, core.ErrTunnelNotFound) {
++					fail("p2p tunnel not found on node")
++				} else {
++					slog.Error("issue p2p signal token failed", "node", node.ID, "tunnel", cmd.Name, "error", err)
++					fail("temporary storage error, retry later")
++				}
++				return
++			}
++			if err := writeJSONLine(stream, p2pSignalTokenResp{
++				Cmd: "p2p_signal_token", OK: true,
++				Username: username, Password: password, ExpiresAt: expiresAt,
++			}); err != nil {
++				slog.Debug("write p2p_signal_token response failed", "error", err)
++			}
++			return
++		}
++	}
++
+ 	// 发现检查以持久层真相源为准：nodeMgr 内存可能包含注册竞态产物
+ 	// （handleRegister 先写内存、SyncFromClient 配对拒绝后仅记警告不回滚，
+ 	// 审查 #1），凭据签发不能认它。nodeRepo 为 nil 时回退内存（测试场景）。
+@@ -727,7 +771,15 @@ func (cs *ControlServer) handleRegister(ctx context.Context, cmd ControlCmd, sta
+ 	if cs.tunnelSvc != nil {
+ 		loaded, err := cs.tunnelSvc.LoadPersisted(ctx, cmd.NodeID)
+ 		if err != nil {
+-			slog.Warn("Failed to load persisted tunnels", "nodeId", cmd.NodeID, "error", err)
++			// 持久化加载失败不能只 Warn 后放弃：applyRuntimeTunnels 不会执行，
++			// TCP/UDP 监听器缺失直到下次自愈（表现为网关端口 connection refused）。
++			// 回退为「仅运行态激活客户端配置」：监听器立即可用，持久层保持不动，
++			// 下次重连重试持久化加载（不落库，避免覆盖管理端配置）。
++			slog.Warn("Failed to load persisted tunnels; activating client config for runtime only",
++				"nodeId", cmd.NodeID, "error", err)
++			if actErr := cs.tunnelSvc.ActivateClientTunnels(ctx, cmd.NodeID, cmd.Tunnels); actErr != nil {
++				slog.Warn("Failed to activate client tunnels as fallback", "nodeId", cmd.NodeID, "error", actErr)
++			}
+ 		} else if len(loaded) == 0 {
+ 			if err := cs.tunnelSvc.SyncFromClient(ctx, cmd.NodeID, cmd.Tunnels); err != nil {
+ 				slog.Warn("Failed to persist initial node tunnels", "nodeId", cmd.NodeID, "error", err)
+@@ -820,9 +872,13 @@ func (cs *ControlServer) sendToNode(ctx context.Context, nodeID string, cmd Cont
+ 	if err != nil {
+ 		return nil, fmt.Errorf("marshal: %w", err)
+ 	}
++	// 写侧同样需要 deadline：对端冻结（SIGSTOP/零窗口）时无界写会挂住
++	// 调用方（REST 请求）直到 smux keepalive 判死（TCP 最长约 90s）
++	stream.SetWriteDeadline(time.Now().Add(10 * time.Second))
+ 	if _, err := stream.Write(append(data, '\n')); err != nil {
+ 		return nil, fmt.Errorf("send: %w", err)
+ 	}
++	stream.SetWriteDeadline(time.Time{})
+ 
+ 	stream.SetReadDeadline(time.Now().Add(timeout))
+ 	scanner := bufio.NewScanner(io.LimitReader(stream, 1<<20)) // 1MB max response
+@@ -909,6 +965,7 @@ func (cs *ControlServer) handleTunnelUpdate(ctx context.Context, cmd ControlCmd,
+ 				cs.persistNode(n)
+ 			}
+ 		}
++		slog.Warn("tunnel_update received but TunnelConfigManager not configured; change only persisted from registration snapshot", "nodeId", nodeID)
+ 	}
+ 
+ 	writeControlResp(stream, "ok", "tunnels updated")
+@@ -919,13 +976,19 @@ func (cs *ControlServer) persistNode(n *core.Node) {
+ 	if cs.nodeRepo == nil || n == nil {
+ 		return
+ 	}
++	// 运行态字段不属于持久化契约：清除后再落库，避免 sysinfo/状态列表随每次
++	// 持久化写入 blob 持续膨胀、重启后离线节点带陈旧运行态"复活"
++	cp := *n
++	cp.SysInfo = nil
++	cp.ClientStatuses = nil
++	cp.RTT = 0
+ 	// Create or Update：先尝试 GetByID 判断是否已存在
+ 	if existing, err := cs.nodeRepo.GetByID(n.ID); err != nil || existing == nil {
+-		if err := cs.nodeRepo.Create(n); err != nil {
++		if err := cs.nodeRepo.Create(&cp); err != nil {
+ 			slog.Debug("Failed to persist node (create)", "nodeId", n.ID, "error", err)
+ 		}
+ 	} else {
+-		if err := cs.nodeRepo.Update(n); err != nil {
++		if err := cs.nodeRepo.Update(&cp); err != nil {
+ 			slog.Debug("Failed to persist node (update)", "nodeId", n.ID, "error", err)
+ 		}
+ 	}
+@@ -952,9 +1015,11 @@ func (cs *ControlServer) PushTunnelUpdate(ctx context.Context, nodeID string, tu
+ 	if err != nil {
+ 		return fmt.Errorf("marshal tunnel_push: %w", err)
+ 	}
++	stream.SetWriteDeadline(time.Now().Add(10 * time.Second))
+ 	if _, err := stream.Write(append(data, '\n')); err != nil {
+ 		return fmt.Errorf("send tunnel_push: %w", err)
+ 	}
++	stream.SetWriteDeadline(time.Time{})
+ 
+ 	stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+ 	raw, err := readControlMsg(stream, maxControlMsgSize)
+diff --git a/internal/tunnel/http.go b/internal/tunnel/http.go
+index cbead09..da59d84 100644
+--- a/internal/tunnel/http.go
++++ b/internal/tunnel/http.go
+@@ -9,6 +9,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"strings"
++	"time"
+ 
+ 	"moleAgent_Serv/internal/core"
+ )
+@@ -90,7 +91,11 @@ func (tg *TunnelGateway) findNodeTunnel(ctx context.Context, nodeID, mappingName
+ 		return nil, ""
+ 	}
+ 	for _, t := range node.Tunnels {
+-		if t.Name == mappingName && t.IsEnabled() {
++		// 仅匹配 HTTP 类型：不设类型限制时，同名 TCP/UDP/webssh 隧道会把
++		// 裸 HTTP 请求写进非 HTTP 流，客户端解析失败后 fallback 到随机
++		// HTTP 隧道后端（信息泄露面）。与域名索引/兜底匹配的类型约束对齐
++		if t.Name == mappingName && t.IsEnabled() &&
++			(t.Type == core.TunnelTypeHTTP || t.Type == core.TunnelTypeHTTPS) {
+ 			return node, t.Name
+ 		}
+ 	}
+@@ -262,6 +267,10 @@ func (tg *TunnelGateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request,
+ 		return
+ 	}
+ 
++	// 上游无响应不能无限阻塞：限时读响应头；body 阶段观察客户端断开
++	//（r.Context 取消时以过期 deadline 解除读阻塞）。裸 smux 流读无
++	// deadline 时，挂死后端会让 goroutine/limiter 配额滞留到节点断开
++	stream.SetReadDeadline(time.Now().Add(60 * time.Second))
+ 	br := bufio.NewReader(trackedStream)
+ 	resp, err := http.ReadResponse(br, r)
+ 	if err != nil {
+@@ -269,8 +278,19 @@ func (tg *TunnelGateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request,
+ 		http.Error(w, "Bad gateway", http.StatusBadGateway)
+ 		return
+ 	}
++	stream.SetReadDeadline(time.Time{})
+ 	defer resp.Body.Close()
+ 
++	stopWatch := make(chan struct{})
++	defer close(stopWatch)
++	go func() {
++		select {
++		case <-r.Context().Done():
++			trackedStream.SetReadDeadline(time.Now())
++		case <-stopWatch:
++		}
++	}()
++
+ 	for key, values := range resp.Header {
+ 		w.Header()[key] = values
+ 	}
+@@ -350,6 +370,17 @@ func (tg *TunnelGateway) handleWebSocketGateway(w http.ResponseWriter, r *http.R
+ 	defer clientConn.Close()
+ 
+ 	resp.Write(clientConn)
++	// 回放 bufio 预读的后端数据：101 后内网服务立即发送的首批 WS 帧可能已
++	// 被 ReadResponse 预读进 br 缓冲，hijack 后直接 biCopy 裸流会把这批
++	// 字节永久丢失（WS 帧序列错位，同 golang/go#26479）
++	if n := br.Buffered(); n > 0 {
++		buffered := make([]byte, n)
++		if _, err := io.ReadFull(br, buffered); err == nil {
++			if _, err := clientConn.Write(buffered); err != nil {
++				slog.Debug("Failed to replay buffered WS data", "tunnel", tunnelName, "error", err)
++			}
++		}
++	}
+ 	slog.Debug("WebSocket connected", "tunnel", tunnelName, "nodeId", node.ID)
+ 
+ 	trackedConn := &countingConn{
+diff --git a/internal/tunnel/stats.go b/internal/tunnel/stats.go
+index f96cf31..e7c2527 100644
+--- a/internal/tunnel/stats.go
++++ b/internal/tunnel/stats.go
+@@ -74,7 +74,14 @@ func (st *StatsTracker) ConnOpened(name string) {
+ 
+ // ConnClosed 记录连接关闭
+ func (st *StatsTracker) ConnClosed(name string) {
+-	s := st.getOrCreate(name)
++	// 只在条目存在时递减：断连清理 Remove(sKey) 与在途连接的延迟关闭竞争时，
++	// getOrCreate 会复活条目并写出 ActiveConns=-1 的僵尸统计
++	st.mu.RLock()
++	s, ok := st.stats[name]
++	st.mu.RUnlock()
++	if !ok {
++		return
++	}
+ 	atomic.AddInt64(&s.ActiveConns, -1)
+ }
+ 
+diff --git a/internal/tunnel/udp.go b/internal/tunnel/udp.go
+index 8b56bc9..9595e51 100644
+--- a/internal/tunnel/udp.go
++++ b/internal/tunnel/udp.go
+@@ -15,13 +15,14 @@ const udpSessionTimeout = 60 * time.Second
+ 
+ // udpSession tracks a UDP source address session
+ type udpSession struct {
+-	srcAddr  *net.UDPAddr
+-	stream   net.Conn
+-	lastSeen time.Time
+-	cancel   context.CancelFunc
+-	sKey     string // stats composite key (nodeID/tunnelName)
+-	nodeID   string // nodeID for connection limiter release
+-	gen      uint64 // generation token for ReleaseConn validation
++	srcAddr   *net.UDPAddr
++	stream    net.Conn
++	lastSeen  time.Time
++	cancel    context.CancelFunc
++	sKey      string // stats composite key (nodeID/tunnelName)
++	nodeID    string // nodeID for connection limiter release
++	gen       uint64 // generation token for ReleaseConn validation
++	destroyed bool   // 幂等销毁标记（mu 保护）：流死亡/过期/隧道停止只回收一次
+ }
+ 
+ // StartUDP 启动 UDP 隧道监听（异步，与 StartTCP 行为一致）
+@@ -55,6 +56,25 @@ func (tg *TunnelGateway) StartUDP(ctx context.Context, tunnel core.Tunnel) error
+ 		sessions := make(map[string]*udpSession)
+ 		var mu sync.Mutex
+ 
++		// destroySession 销毁单个 UDP 会话（幂等）：节点侧流死亡也必须触发
++		// 回收，否则死会话以黑洞状态占用连接配额直到过期清理
++		destroySession := func(key string, s *udpSession) {
++			mu.Lock()
++			if s.destroyed {
++				mu.Unlock()
++				return
++			}
++			s.destroyed = true
++			if cur, ok := sessions[key]; ok && cur == s {
++				delete(sessions, key)
++			}
++			mu.Unlock()
++			s.cancel()
++			s.stream.Close()
++			tg.stats.ConnClosed(s.sKey)
++			tg.limiter.ReleaseConn(s.nodeID, s.sKey, s.gen)
++		}
++
+ 		// 会话清理协程
+ 		cleanupDone := make(chan struct{})
+ 		go func() {
+@@ -70,12 +90,10 @@ func (tg *TunnelGateway) StartUDP(ctx context.Context, tunnel core.Tunnel) error
+ 					now := time.Now()
+ 					for key, s := range sessions {
+ 						if now.Sub(s.lastSeen) > udpSessionTimeout {
+-							s.cancel()
+-							s.stream.Close()
+-							tg.stats.ConnClosed(s.sKey)
+-						tg.limiter.ReleaseConn(s.nodeID, s.sKey, s.gen)
+-							delete(sessions, key)
++							mu.Unlock()
++							destroySession(key, s)
+ 							slog.Debug("UDP session expired", "tunnel", tunnel.Name, "src", key)
++							mu.Lock()
+ 						}
+ 					}
+ 					mu.Unlock()
+@@ -190,6 +208,8 @@ func (tg *TunnelGateway) StartUDP(ctx context.Context, tunnel core.Tunnel) error
+ 							if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+ 								continue
+ 							}
++							// 节点侧流死亡：销毁会话回收配额，否则黑洞到过期清理
++							destroySession(key, sess)
+ 							return
+ 						}
+ 						if bwLimiter := tg.limiter.BWLimiterFor(newSKey); bwLimiter != nil {
+@@ -225,6 +245,10 @@ func (tg *TunnelGateway) StartUDP(ctx context.Context, tunnel core.Tunnel) error
+ 			if fwdStream != nil {
+ 				if _, err := fwdStream.Write(buf[:n]); err != nil {
+ 					slog.Debug("UDP write to stream failed", "tunnel", tunnel.Name, "error", err)
++					// 流写死（节点侧异常）：销毁会话回收配额，后续包走新建会话路径
++					if sess != nil {
++						destroySession(key, sess)
++					}
+ 					continue
+ 				}
+ 			}
+@@ -234,10 +258,14 @@ func (tg *TunnelGateway) StartUDP(ctx context.Context, tunnel core.Tunnel) error
+ 		// 清理所有会话
+ 		mu.Lock()
+ 		for _, s := range sessions {
++			if s.destroyed {
++				continue // 已被 destroySession 回收，避免二次释放
++			}
++			s.destroyed = true
+ 			s.cancel()
+ 			s.stream.Close()
+ 			tg.stats.ConnClosed(s.sKey)
+-				tg.limiter.ReleaseConn(s.nodeID, s.sKey, s.gen)
++			tg.limiter.ReleaseConn(s.nodeID, s.sKey, s.gen)
+ 		}
+ 		sessions = make(map[string]*udpSession)
+ 		mu.Unlock()
+diff --git a/internal/tunnel/ws_transport.go b/internal/tunnel/ws_transport.go
+index acf61af..01c20a4 100644
+--- a/internal/tunnel/ws_transport.go
++++ b/internal/tunnel/ws_transport.go
+@@ -44,13 +44,15 @@ type wsListener struct {
+ 	httpServer *http.Server
+ 	connCh     chan net.Conn
+ 	ln         net.Listener
+-	once       sync.Once
++	closed     chan struct{} // 关闭信号：send 侧经 select 感知，避免向已关闭 channel 发送 panic
++	closeOnce  sync.Once
+ }
+ 
+ func newWSListener(ln net.Listener, tlsConfig *tls.Config) *wsListener {
+ 	wl := &wsListener{
+ 		connCh: make(chan net.Conn, 1000),
+ 		ln:     ln,
++		closed: make(chan struct{}),
+ 	}
+ 
+ 	mux := http.NewServeMux()
+@@ -83,8 +85,13 @@ func (wl *wsListener) handleUpgrade(w http.ResponseWriter, r *http.Request) {
+ 		slog.Debug("WS upgrade failed", "remote", r.RemoteAddr, "error", err)
+ 		return
+ 	}
++	// close(connCh) 与在途 upgrade 的 send 并发会 panic（send on closed channel）：
++	// 用 closed 信号让 send 侧在关闭后走拒绝分支
+ 	select {
+ 	case wl.connCh <- &wsConn{conn: conn}:
++	case <-wl.closed:
++		conn.Close()
++		slog.Warn("WS listener closed, connection rejected", "remote", conn.RemoteAddr())
+ 	default:
+ 		conn.Close()
+ 		slog.Warn("WS accept queue full, connection rejected", "remote", conn.RemoteAddr())
+@@ -92,15 +99,18 @@ func (wl *wsListener) handleUpgrade(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func (wl *wsListener) Accept() (net.Conn, error) {
+-	conn, ok := <-wl.connCh
+-	if !ok {
++	// connCh 永不 close（与在途 upgrade 的 send 竞争会 panic）：
++	// 关闭态经 closed 信号通知
++	select {
++	case conn := <-wl.connCh:
++		return conn, nil
++	case <-wl.closed:
+ 		return nil, net.ErrClosed
+ 	}
+-	return conn, nil
+ }
+ 
+ func (wl *wsListener) Close() error {
+-	wl.once.Do(func() { close(wl.connCh) })
++	wl.closeOnce.Do(func() { close(wl.closed) })
+ 	return wl.httpServer.Close()
+ }
+ 

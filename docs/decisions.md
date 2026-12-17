@@ -209,3 +209,15 @@
 ## 2026-10-02 通道加密分支合并 master（c45c68e）
 
 `feat/channel-encryption-psk`（87bb713，16 commits）合入 master，merge commit c45c68e。冲突仅 docs/decisions.md（双方文末追加节，两侧保留），client.go（master 的 A-1 修复 × 分支的 enc 接线）与 control.go 等自动合并一次通过。合并后验收：server/client/shared 三模块 build/vet/test 全绿（**nodeid 2 例 Windows 红随 master B-4 修复并入转绿**）、`-tags p2p` 构建/vet 绿、desktop/manager GOWORK=off 绿；合并后代码重编 linux 二进制，WSL E2E 1-26 **PASS=29 FAIL=0**（sc25 ws/sc26 kcp 全链路加密复测含修复版语义）。master 已推 GitHub；GUI 两嵌套模块 go.sum 未再 tidy（GOWORK=off 构建已证无需）。分支与 worktree mole-wt-psk 保留（已并入，后续可 `git worktree remove` + 删分支）。生产上线按方案 B.5 节奏：enabled → 服务端 enc 覆盖率对账（明文 WARN 应为 0）→ ≤30 天翻 require=true。
+
+## 2026-12-17 旧仓库归档：工作区遗留三件导入（本机 Linux 工作区）
+
+px 服务器复验为 `srv/v0.7.3`（二进制即 `d454d24`，前后端产物已含 `64c666f` 前端修复）后，按「旧仓库退出维护」流程做删除前终验，发现三件只存在于旧工作区的内容，全部导入本仓库（原文零改动，仅加标注头，`docs/archive/README.md` 记录核验方式）：
+
+| # | 件 | 原始位置 | 归属裁决 | 风险 |
+|---|---|---|---|---|
+| A | 跨端契约文档 | 工作区根 `mole/CLAUDE.md`（2026-09-16，不属任何 git 仓库） | 入 `docs/archive/cross-repo-contract-2026-09-16.md`，头部标注「仓库结构描述已被 monorepo 取代、技术契约仍有效」的换算表 | 低：与 `server/CLAUDE.md`/`client/CLAUDE.md` 有少量重叠，标注头已声明以二者为权威 |
+| B | 协议地基设计稿（SCRAM 挑战应答/协议单源/epoch 顶替） | 旧 Serv 分支 `docs/protocol-foundation-design` tip `c6f6c01`——**从未合入 master**，故 2026-09-29 迁移（按 master+tag 可达集）未带入 | 入 `docs/plans/2026-08-16-协议地基改造设计方案.md`，标注头记录三项现状：①已实施（SEC-01 proof）②已实施（shared/proto 形态）③**未实施**（epoch 全仓零命中，本稿仍是唯一设计文档） | 无：纯文档；重启 ③ 时的起稿点 |
+| C | 两轮审查原始补丁 | 工作区根 `mole/{client_round1,server_round0}_review.diff`（1892/2159 行，从未入库） | 入 `docs/archive/legacy-reviews/`。判定依据：抽样新增行 25 个长标识符在当前 master `git grep -F` 25/25 命中，且 pre-image blob（`client.go@881dce3` 属旧 Client、`main.go@1c9876e` 属旧 Serv）在两边对象库均可达——改动已落地，原件留作审查上下文 | 低：约 148KB 非可执行文本 |
+
+删除前置校验（纯净 bare 克隆，零本地 fetch 污染）：旧 Serv 2 分支 + Client 5 分支 tip 全部 `merge-base --is-ancestor` 于本仓库 `master`；`rev-list --count master..<tip>` 全为 0；tag 对象与 `srv/*`/`cli/*` 一一同号。结论：**除上述三件外旧仓库无独有内容**，`moleAgent_Serv`/`moleAgent_client` 本机工作树删除、Gitea 归档不再阻塞。`p2punch` 不在此列（本地 `master` 107 commits 未推送 + `mode_v6_tcp_test.go` 未移植，单独处理）。
